@@ -1,0 +1,19 @@
+# Залежності та збірка
+node_modules/
+target/
+dist/
+build/
+out/
+
+# Середовище та секрети
+.env
+.env.*
+!.env.example
+
+# ОС і редактори
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~
