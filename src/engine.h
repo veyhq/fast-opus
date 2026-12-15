@@ -39,6 +39,7 @@ typedef struct fo_engine {
     int          resampler_ready;
     uint32_t     stream_channels;   /* канальність потоку (OpusHead): 1/2 */
     uint32_t     work_channels;     /* канальність робочого шляху (resampler+ring) */
+    uint32_t     pre_skip_left;     /* семплів pre-skip ще не відкинуто (48k) */
 
     /* демультиплексор і джерело */
     fo_ogg_demux demux;

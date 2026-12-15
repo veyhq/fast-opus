@@ -17,7 +17,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef int64_t (*fo_supply_fn)(void *user, void *dst, size_t frames, fo_pcm_format fmt);
 
 struct fo_output {
     AudioUnit unit;
@@ -208,8 +207,8 @@ const fo_output_vtable *fo_output_platform(void) { return &ca_vt; }
 fo_output_kind fo_output_platform_kind(void) { return FO_KIND_COREAUDIO; }
 const char *fo_output_backend_name(void) { return "coreaudio"; }
 
-void fo_output_set_supply(fo_output *o, void *fn, void *user) {
+void fo_output_set_supply(fo_output *o, fo_supply_fn fn, void *user) {
     if (!o) return;
-    o->supply = (fo_supply_fn)fn;
+    o->supply = fn;
     o->supply_user = user;
 }

@@ -84,9 +84,14 @@ const fo_output_vtable *fo_output_platform(void);
 /* Зручна обгортка движка: відкрити дефолтний пристрій. */
 fo_status fo_output_open_default(fo_output **out, const fo_output_desc *desc);
 
+/* Supply-колбек движка: наповнити dst формату fmt на frames фреймів. */
+typedef int64_t (*fo_supply_fn)(void *user, void *dst, size_t frames, fo_pcm_format fmt);
+
 /* Реєстрація supply-колбеку (pull-моделі WASAPI/CoreAudio/AAudio/Web;
-   ALSA — push-потік рендеру, що тягне supply сам). */
-void fo_output_set_supply(fo_output *o, void *fn, void *user);
+   ALSA — push-потік рендеру, що тягне supply сам). Типований вказівник
+   на функцію (НЕ void*): ISO C забороняє каст функція↔обʼєктний вказівник,
+   і -Wpedantic на Linux це справедливо ламав збірку. */
+void fo_output_set_supply(fo_output *o, fo_supply_fn fn, void *user);
 
 /* Назва чинного бекенду для діагностики ("wasapi"/"alsa"/"coreaudio"/
    "aaudio"/"web"/"none"). */

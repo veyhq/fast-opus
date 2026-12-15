@@ -171,7 +171,7 @@ int main(void) {
         CHECK(fo_open_memory(eng, stream, off) == FO_OK, "open #1");
         CHECK(fo_open_memory(eng, stream, off) == FO_OK, "open #2 replaces source");
         float dummy[4]; (void)dummy;
-        int16_t pcm[1920];
+        int16_t pcm[1920 * 2]; /* стерео: 1920 фреймів = 3840 семплів (ASan ловив переповнення) */
         int64_t n = fo_read_pcm(eng, pcm, 1920);
         CHECK(n > 0, "pcm after double open");
         fo_destroy(eng);

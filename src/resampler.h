@@ -29,6 +29,12 @@ typedef struct fo_resampler {
     float   *history;   /* кільце interleaved float32 */
     uint32_t hist_frames;
     uint64_t hist_write;/* наступна позиція запису у фреймах */
+    /* Стримінгова фаза: абсолютна позиція наступного виходу у вхідних
+       фреймах, * out_rate (точна раціональна арифметика, без дрейфу).
+       Зберігається між викликами — інакше кожен блок скидає фазу до 0
+       і на межах пакетів губиться/дублюється час (~6.6% на 48k→44.1k). */
+    uint64_t phase_num;          /* наступний вихід: фаза * out_rate */
+    uint64_t consumed_in;        /* фреймів входу вже «зʼїдено» виходами */
 } fo_resampler;
 
 fo_status fo_resampler_init(fo_resampler *r, uint32_t in_rate, uint32_t out_rate,

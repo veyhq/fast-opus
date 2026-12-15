@@ -8,11 +8,6 @@
 
 #define FO_MAX_FRAME_48K 5760 /* 120 ms при 48 кГц */
 
-static void *dec_alloc(const fo_allocator *a, size_t n) {
-    if (a && a->alloc) return a->alloc(n, a->user);
-    return malloc(n);
-}
-
 fo_status fo_decoder_init(fo_decoder *d, uint32_t channels,
                           const fo_allocator *alloc) {
     if (!d || (channels != 1 && channels != 2)) return FO_INVALID_ARG;

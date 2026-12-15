@@ -165,6 +165,10 @@ static fo_status ensure_decoder_and_resampler(fo_engine *e,
     e->work_channels = e->cfg.channels;
     if (head->output_gain != 0)
         fo_decoder_set_gain_q78(&e->decoder, head->output_gain);
+    /* pre-skip: енкодерний padding на початку потоку відсікаємо в
+       decode_and_enqueue — інакше старт зміщується на ~6.5 мс і
+       ламається gapless між треками. */
+    e->pre_skip_left = head->pre_skip;
     st = fo_resampler_init(&e->resampler, 48000, e->cfg.target_sample_rate,
                            e->work_channels, e->cfg.quality, &e->alloc);
     if (st != FO_OK) {
@@ -245,14 +249,15 @@ void fo_engine_upmix_block(fo_engine *e, const void *src_pcm,
         float *d = (float *)dst_pcm;
         for (i = 0; i < frames; ++i) {
             if (sc == 1 && wc == 2) { d[2 * i] = s[i]; d[2 * i + 1] = s[i]; }
-            else /* sc==2, wc==1 */ d[i] = s[2 * i]; /* перший канал */
+            /* stereo→mono: даунмікс (L+R)/2, не лише лівий канал */
+            else d[i] = 0.5f * (s[2 * i] + s[2 * i + 1]);
         }
     } else {
         const int16_t *s = (const int16_t *)src_pcm;
         int16_t *d = (int16_t *)dst_pcm;
         for (i = 0; i < frames; ++i) {
             if (sc == 1 && wc == 2) { d[2 * i] = s[i]; d[2 * i + 1] = s[i]; }
-            else d[i] = s[2 * i];
+            else d[i] = (int16_t)(((int)s[2 * i] + (int)s[2 * i + 1]) / 2);
         }
     }
 }
@@ -271,6 +276,22 @@ static int64_t decode_and_enqueue(fo_engine *e, const uint8_t *pkt, size_t len)
         return n;
     }
     FO_ATOMIC_FETCH_ADD_U64(&e->st_decoded, 1);
+
+    /* pre-skip обрізка: перші pre_skip семплів потоку не ставимо в кільце */
+    if (e->pre_skip_left > 0 && n > 0) {
+        uint32_t drop = e->pre_skip_left < (uint32_t)n ? e->pre_skip_left : (uint32_t)n;
+        uint32_t ch = e->stream_channels;
+        if (dec_fmt == FO_PCM_FLOAT) {
+            float *f = e->tmp_f32;
+            memmove(f, f + (size_t)drop * ch, (size_t)(n - (int64_t)drop) * ch * sizeof(float));
+        } else {
+            int16_t *s = e->tmp_s16;
+            memmove(s, s + (size_t)drop * ch, (size_t)(n - (int64_t)drop) * ch * sizeof(int16_t));
+        }
+        n -= (int64_t)drop;
+        e->pre_skip_left -= drop;
+        if (n == 0) return FO_OK; /* увесь пакет був пре-скіпом */
+    }
 
     /* гучність: застосовуємо тут (до ресемплу), потім ресемплер */
     {

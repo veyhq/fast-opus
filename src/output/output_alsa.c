@@ -13,10 +13,10 @@
 #include "output.h"
 #include "../thread_compat.h"
 #include <alsa/asoundlib.h>
+#include <alloca.h> /* snd_pcm_hw_params_alloca на glibc */
 #include <stdlib.h>
 #include <string.h>
 
-typedef int64_t (*fo_supply_fn)(void *user, void *dst, size_t frames, fo_pcm_format fmt);
 
 struct fo_output {
     snd_pcm_t *pcm;
@@ -40,13 +40,16 @@ static int try_configure(snd_pcm_t *pcm, const fo_output_desc *desc, unsigned *r
     if (snd_pcm_hw_params_set_rate_near(pcm, hw, &rate, NULL) < 0) return -1;
     if (snd_pcm_hw_params_set_channels(pcm, hw, desc->channels) < 0) return -1;
 
-    snd_pcm_uframes_t buffer_size = (desc->sample_rate * 2) / 10; /* 200 мс */
-    if (desc->latency_frames) buffer_size = desc->sample_rate / 10 + desc->latency_frames;
-    snd_pcm_uframes_t period_time = (desc->latency_frames)
-                                        ? (snd_pcm_uframes_t)(desc->latency_frames * 1000000u / desc->sample_rate)
-                                        : 20000; /* 20 мс */
-    snd_pcm_hw_params_set_buffer_time_near(pcm, hw, &buffer_size, NULL);
-    if (snd_pcm_hw_params_set_period_time_near(pcm, hw, &period_time, NULL) < 0) return -1;
+    /* ALSA *_time_near очікують unsigned int* (мікросекунди окремо для
+       buffer/period); snd_pcm_uframes_t* тут — типова помилка бекенду. */
+    unsigned int buffer_us = (desc->sample_rate * 2) / 10 * 1000000u / desc->sample_rate; /* 200 мс */
+    if (desc->latency_frames)
+        buffer_us = 100000u + desc->latency_frames * 1000000u / desc->sample_rate;
+    unsigned int period_us = (desc->latency_frames)
+                                 ? desc->latency_frames * 1000000u / desc->sample_rate
+                                 : 20000u; /* 20 мс */
+    snd_pcm_hw_params_set_buffer_time_near(pcm, hw, &buffer_us, NULL);
+    if (snd_pcm_hw_params_set_period_time_near(pcm, hw, &period_us, NULL) < 0) return -1;
     if (snd_pcm_hw_params(pcm, hw) < 0) return -1;
     if (rate_out) *rate_out = rate;
     return 0;
@@ -162,8 +165,8 @@ const fo_output_vtable *fo_output_platform(void) { return &alsa_vt; }
 fo_output_kind fo_output_platform_kind(void) { return FO_KIND_ALSA; }
 const char *fo_output_backend_name(void) { return "alsa"; }
 
-void fo_output_set_supply(fo_output *o, void *fn, void *user) {
+void fo_output_set_supply(fo_output *o, fo_supply_fn fn, void *user) {
     if (!o) return;
-    o->supply = (fo_supply_fn)fn;
+    o->supply = fn;
     o->supply_user = user;
 }

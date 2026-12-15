@@ -75,8 +75,9 @@ fo_status fo_resampler_init(fo_resampler *r, uint32_t in_rate, uint32_t out_rate
 
     r->phases = (q == FO_RESAMPLE_HQ) ? 32u : 8u;
     r->taps   = (q == FO_RESAMPLE_HQ) ? 96u : 32u;
-    /* історія тримає taps/2 попередніх + 1 наступний фрейм запасу */
-    r->hist_frames = (r->taps / 2) + 8;
+    /* Історія тримає повне вікно taps + запас: стримінгові центри ядер
+       можуть лежати майже на межі блоку, і half-вікна taps/2 не вистачає. */
+    r->hist_frames = r->taps + 64;
 
     r->kernel = (float *)res_alloc(&r->alloc, (size_t)r->phases * r->taps * sizeof(float));
     r->history = (float *)res_alloc(&r->alloc,
@@ -129,7 +130,7 @@ void fo_resampler_deinit(fo_resampler *r) {
 void fo_resampler_reset(fo_resampler *r) {
     if (r && r->history && r->hist_frames > 0)
         memset(r->history, 0, (size_t)r->hist_frames * r->channels * sizeof(float));
-    if (r) r->hist_write = 0;
+    if (r) { r->hist_write = 0; r->phase_num = 0; r->consumed_in = 0; }
 }
 
 int64_t fo_resampler_process(fo_resampler *r,
@@ -172,44 +173,52 @@ int64_t fo_resampler_process(fo_resampler *r,
     uint64_t step_num = r->in_rate;   /* крок позиції: in_rate/out_rate */
     uint64_t step_den = r->out_rate;
 
-    /* Запишемо вхід у кільцеву історію (float32) */
+    /* По-кадровий запис у кільцеву історію + генерація виходів на ходу:
+       писати весь блок перед генерацією не можна — блок більший за кільце
+       витісняв би власні ранні кадри до того, як ядра їх прочитають. */
     float *hist = r->history;
     uint32_t hist_cap = r->hist_frames;
-    if (in_fmt == FO_PCM_FLOAT) {
-        const float *s = (const float *)in;
-        size_t i;
-        for (i = 0; i < in_frames; ++i) {
-            uint32_t idx = (uint32_t)((r->hist_write + i) % hist_cap);
-            memcpy(&hist[(size_t)idx * ch], &s[i * ch], ch * sizeof(float));
-        }
-    } else {
-        const int16_t *s = (const int16_t *)in;
-        size_t i;
-        uint32_t c;
-        for (i = 0; i < in_frames; ++i) {
-            uint32_t idx = (uint32_t)((r->hist_write + i) % hist_cap);
-            for (c = 0; c < ch; ++c)
-                hist[(size_t)idx * ch + c] = (float)s[i * ch + c] / 32768.0f;
-        }
-    }
     uint64_t hist_end = r->hist_write + in_frames; /* перший вільний фрейм */
 
-    uint64_t pos_num = 0; /* позиція у вхідних фреймах * step_den */
+    /* Стримінгова фаза: r->phase_num — абсолютна позиція наступного виходу
+       у вхідних фреймах * out_rate; r->consumed_in — скільки входу вже
+       спожито (для межі доступності). Координати ядер абсолютні, тому
+       вікно не обрізається на межах блоків. */
+    uint64_t pos_num = r->phase_num;
     int64_t produced = 0;
     uint32_t half = r->taps / 2;
+    size_t in_i = 0;
 
     while (produced < (int64_t)out_cap_frames) {
-        uint64_t base_frame = pos_num / step_den;             /* цілий фрейм */
+        /* Дозаписати вхід до кадру, що покриває центр наступного виходу */
+        while (in_i < in_frames && (pos_num / step_den) >= r->hist_write + in_i) {
+            uint64_t wpos = r->hist_write + in_i;
+            uint32_t idx = (uint32_t)(wpos % hist_cap);
+            if (in_fmt == FO_PCM_FLOAT) {
+                const float *s = (const float *)in;
+                memcpy(&hist[(size_t)idx * ch], &s[in_i * ch], ch * sizeof(float));
+            } else {
+                const int16_t *s = (const int16_t *)in;
+                uint32_t c;
+                for (c = 0; c < ch; ++c)
+                    hist[(size_t)idx * ch + c] = (float)s[in_i * ch + c] / 32768.0f;
+            }
+            in_i++;
+        }
+        uint64_t base_frame = pos_num / step_den;             /* цілий фрейм (абсолютний) */
         uint32_t frac_num = (uint32_t)(pos_num % step_den);   /* дробова частина */
-        /* перетворити дробову частину в індекс фази 0..phases-1 */
         uint32_t phase = (uint32_t)(((uint64_t)frac_num * r->phases) / step_den);
         if (phase >= r->phases) phase = r->phases - 1;
 
-        /* центр ядра: останні half фреймів історії вважаються «минулим» */
-        int64_t center = (int64_t)base_frame; /* відносна координата */
+        /* Вихід доступний, коли центр ядра вже в межах записаного входу.
+           Майбутні тапи за hist_end просто пропускаються (вікно звужується
+           на межі потоку) — як у старій логіці, але фаза лишається
+           стримінговою, тож наступний блок не повторює цю роботу. */
+        if (base_frame >= hist_end) break;
+
+        int64_t center = (int64_t)base_frame; /* абсолютна координата */
         const float *kern = &r->kernel[(size_t)phase * r->taps];
 
-        /* акумулятори по каналах */
         float acc[2] = {0.0f, 0.0f};
         uint32_t c;
         for (c = 0; c < ch; ++c) acc[c] = 0.0f;
@@ -218,8 +227,9 @@ int64_t fo_resampler_process(fo_resampler *r,
         for (k = 0; k < r->taps; ++k) {
             int64_t frame_idx = center - (int64_t)half + (int64_t)k;
             if (frame_idx < 0) continue;
-            uint64_t abs_idx = r->hist_write + (uint64_t)frame_idx;
-            if (abs_idx >= hist_end) break;
+            uint64_t abs_idx = (uint64_t)frame_idx;
+            if (abs_idx >= r->hist_write + in_i) break; /* ще не записано */
+            if (abs_idx + hist_cap <= r->hist_write) continue; /* вже витіснено кільцем */
             uint32_t hidx = (uint32_t)(abs_idx % hist_cap);
             const float *fr = &hist[(size_t)hidx * ch];
             float w = kern[k];
@@ -243,13 +253,29 @@ int64_t fo_resampler_process(fo_resampler *r,
         }
         ++produced;
 
-        /* наступний вихідний фрейм: pos += in_rate */
+        /* наступний вихідний фрейм: абсолютна фаза += in_rate */
         pos_num += step_num;
-        /* якщо центр за межами доступної історії — стоп (решта при наступному блоці) */
-        if ((uint64_t)(pos_num / step_den) >= in_frames) break;
-        (void)in_frames;
     }
 
+    /* Невидані кадри входу лишаємо на наступний виклик: записуємо лише
+       фактично оброблені, щоб абсолютні координати не розсинхронилися.
+       (За звичайного виклику out_cap достатньо, і in_i доходить до кінця.) */
+    for (; in_i < in_frames; ++in_i) {
+        uint64_t wpos = r->hist_write + in_i;
+        uint32_t idx = (uint32_t)(wpos % hist_cap);
+        if (in_fmt == FO_PCM_FLOAT) {
+            const float *s = (const float *)in;
+            memcpy(&hist[(size_t)idx * ch], &s[in_i * ch], ch * sizeof(float));
+        } else {
+            const int16_t *s = (const int16_t *)in;
+            uint32_t c;
+            for (c = 0; c < ch; ++c)
+                hist[(size_t)idx * ch + c] = (float)s[in_i * ch + c] / 32768.0f;
+        }
+    }
+    (void)hist_end;
+    r->phase_num = pos_num;
+    r->consumed_in = pos_num / step_den;
     r->hist_write = hist_end;
     return produced;
 }

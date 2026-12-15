@@ -133,7 +133,10 @@ int64_t fo_read_pcm(void *engine_handle, void *data, size_t max_frames) {
     if ((e->cfg.flags & FO_FLAG_DECODE_THREAD) == 0 && !FO_ATOMIC_LOAD_INT(&e->eof) && e->opened) {
         int guard = 0;
         fo_mutex_lock(&e->mutex);
-        while (fo_ring_available_write(&e->ring) > 0 && guard++ < 64) {
+        /* Декодуємо лише коли в кільці є місце на цілий пакет: інакше
+           частковий запис на межі кільця губить хвіст пакета, а фаза
+           ресемплера вже просунута — для 44.1k це було −6.6% кадрів. */
+        while (fo_ring_available_write(&e->ring) >= 5760 && guard++ < 64) {
             int64_t r = fo_engine_pull_one_packet(e);
             if (FO_ATOMIC_LOAD_INT(&e->eof)) break; /* EOF демюксера (pull повертає FO_OK==0 і при успіху) */
             if (r == FO_BAD_PACKET) continue;
@@ -281,15 +284,14 @@ fo_status fo_play(void *engine_handle) {
 
     const fo_output_vtable *vt = fo_output_platform();
     /* supply завжди float/int за конфігом; реєструємо колбек для бекенду */
-    fo_output_set_supply(e->output,
-                         (void *)&fo_engine_supply, e);
+    fo_output_set_supply(e->output, &fo_engine_supply, e);
 
     /* Передзаповнення кільця до старту пристрою: інакше перші буфери
        грають тишу й одразу лічать underrun. Без decode-потоку supply
        додатково тягне сам, але стартовий запас прибирає ривки. */
     if (e->opened && !FO_ATOMIC_LOAD_INT(&e->eof)) {
         int guard = 0;
-        while (fo_ring_available_write(&e->ring) > 0 && guard++ < 256) {
+        while (fo_ring_available_write(&e->ring) >= 5760 && guard++ < 256) {
             int64_t r = fo_engine_pull_one_packet(e);
             if (FO_ATOMIC_LOAD_INT(&e->eof)) break; /* EOF демюксера */
             if (r == FO_BAD_PACKET) continue;
@@ -391,6 +393,8 @@ fo_status fo_seek_seconds(void *engine_handle, double seconds) {
         e->io.pos = (size_t)bytepos;
     }
     FO_ATOMIC_STORE_INT(&e->eof, 0);
+    /* pre-skip після seek не застосовуємо (ціль уже всередині потоку) */
+    e->pre_skip_left = 0;
     FO_ATOMIC_STORE_U64(&e->total_decoded_frames, 0);
     /* played_frames виставляємо в цільові (на цільовій частоті) */
     {

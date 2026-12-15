@@ -29,7 +29,6 @@
 #include <string.h>
 #include <stdio.h>
 
-typedef int64_t (*fo_supply_fn)(void *user, void *dst, size_t frames, fo_pcm_format fmt);
 
 struct fo_output {
     fo_output_desc desc;
@@ -264,13 +263,11 @@ static void cleanup_failed_open(fo_output *o, IMMDevice *dev) {
     o->device = NULL;
 }
 
-/* Подія winmm: драйвер сигналізує WOM_DONE на цьому хендлі. */
+/* Подія winmm: драйвер сам сигналізує WOM_DONE на цьому хендлі при
+   CALLBACK_EVENT (функція-колбек тут не потрібна і не сумісна:
+   CALLBACK_FUNCTION | CALLBACK_EVENT одночасно — помилка за MSDN,
+   dwCallback тоді трактується неоднозначно). */
 static HANDLE wmm_done_event = NULL;
-static void CALLBACK wmm_callback(HWAVEOUT hwo, UINT uMsg, DWORD_PTR dwInstance,
-                                  DWORD_PTR dwParam1, DWORD_PTR dwParam2) {
-    (void)hwo; (void)dwInstance; (void)dwParam1; (void)dwParam2;
-    if (uMsg == WOM_DONE && wmm_done_event) SetEvent(wmm_done_event);
-}
 
 /* winmm-fallback: відкрити waveOut напряму (WAVE_MAPPER, потім кожен). */
 static fo_status wasapi_open_winmm_fallback(fo_output *o, const fo_output_desc *desc) {
@@ -289,16 +286,35 @@ static fo_status wasapi_open_winmm_fallback(fo_output *o, const fo_output_desc *
     wf.cbSize = 0;
 
     MMRESULT mr = waveOutOpen(&o->wmm_dev, WAVE_MAPPER, &wf,
-                              (DWORD_PTR)wmm_callback, 0,
-                              CALLBACK_FUNCTION | CALLBACK_EVENT);
-    if (mr == MMSYSERR_NOERROR) { o->winmm_fallback = 1; return FO_OK; }
+                              (DWORD_PTR)wmm_done_event, 0,
+                              CALLBACK_EVENT);
+    if (mr == MMSYSERR_NOERROR) {
+        /* Перевірити, що пристрій справді підтримує запитану частоту:
+           waveOutOpen може мовчки підмінити формат на найближчий. */
+        WAVEOUTCAPSW caps; memset(&caps, 0, sizeof(caps));
+        if (waveOutGetDevCapsW(WAVE_MAPPER, &caps, sizeof(caps)) == MMSYSERR_NOERROR) {
+            DWORD want = 0;
+            if (wf.wBitsPerSample == 16) {
+                if (desc->sample_rate == 48000) want = WAVE_FORMAT_48M16;
+                else if (desc->sample_rate == 44100) want = WAVE_FORMAT_4M16;
+                else if (desc->sample_rate == 22050) want = WAVE_FORMAT_2M16;
+                else if (desc->sample_rate == 11025) want = WAVE_FORMAT_1M16;
+            }
+            if (want && !(caps.dwFormats & want)) {
+                /* Пристрій не підтверджує частоту — не ризикуємо темпом */
+                waveOutClose(o->wmm_dev); o->wmm_dev = NULL;
+                mr = MMSYSERR_NOMEM;
+            }
+        }
+        if (mr == MMSYSERR_NOERROR) { o->winmm_fallback = 1; return FO_OK; }
+    }
     {
         UINT n = waveOutGetNumDevs();
         UINT i;
         for (i = 0; i < n; ++i) {
             mr = waveOutOpen(&o->wmm_dev, i, &wf,
-                             (DWORD_PTR)wmm_callback, 0,
-                             CALLBACK_FUNCTION | CALLBACK_EVENT);
+                             (DWORD_PTR)wmm_done_event, 0,
+                             CALLBACK_EVENT);
             if (mr == MMSYSERR_NOERROR) { o->winmm_fallback = 1; return FO_OK; }
         }
     }
@@ -602,8 +618,8 @@ const fo_output_vtable *fo_output_platform(void) { return &wasapi_vt; }
 fo_output_kind fo_output_platform_kind(void) { return FO_KIND_WASAPI; }
 const char *fo_output_backend_name(void) { return "wasapi"; }
 
-void fo_output_set_supply(fo_output *o, void *fn, void *user) {
+void fo_output_set_supply(fo_output *o, fo_supply_fn fn, void *user) {
     if (!o) return;
-    o->supply = (fo_supply_fn)fn;
+    o->supply = fn;
     o->supply_user = user;
 }

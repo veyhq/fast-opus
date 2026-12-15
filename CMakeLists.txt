@@ -142,6 +142,9 @@ if(MSVC)
   endif()
 else()
   target_compile_options(fastopus PRIVATE -O3 -Wall -Wextra -Werror -Wpedantic)
+  # glibc: без цих макросів -std=c11 ховає timespec/pthread і alsa/global.h
+  # перевизначає struct timespec (перша реальна Linux-збірка через WSL).
+  target_compile_definitions(fastopus PRIVATE _DEFAULT_SOURCE _POSIX_C_SOURCE=200809L)
   if(FASTOPUS_NATIVE AND NOT EMSCRIPTEN AND NOT ANDROID)
     target_compile_options(fastopus PRIVATE -march=native)
   endif()
