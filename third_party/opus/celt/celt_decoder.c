@@ -450,10 +450,14 @@ void celt_synthesis(const CELTMode *mode, celt_norm *X, celt_sig * out_syn[],
    }
    /* Saturate IMDCT output so that we can't overflow in the pitch postfilter
       or in the */
+#ifdef FIXED_POINT
+   /* У float-збірці SATURATE — тотожний макрос (celt/arch.h), цикл лише
+      марно ганяє памʼять; сусідня PLC-гілка (рядки ~858) ховає його так само. */
    c=0; do {
       for (i=0;i<N;i++)
          out_syn[c][i] = SATURATE(out_syn[c][i], SIG_SAT);
    } while (++c<CC);
+#endif
    RESTORE_STACK;
 }
 

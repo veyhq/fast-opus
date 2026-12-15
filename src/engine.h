@@ -48,11 +48,12 @@ typedef struct fo_engine {
     /* кільце PCM після ресемплу (формат cfg.format, частота cfg.target) */
     fo_ring      ring;
 
-    /* буфери-черги між декодером і ресемплером */
-    float        tmp_f32[5760 * 2];
-    int16_t      tmp_s16[5760 * 2];
-    void        *resample_out;   /* cfg.format, до 5760*2 семплів (legacy/PLC-шлях) */
-    size_t       resample_out_cap_frames;
+    /* Буфер декодера: лише один формат живий за раз (union економить
+       ~23 КБ у структурі движка). */
+    union {
+        float   tmp_f32[5760 * 2];
+        int16_t tmp_s16[5760 * 2];
+    };
     /* робочі буфери канального мапінгу: upmix декодера -> ресемплер -> кільце */
     void        *ring_work;                 /* work_channels, формат dec_fmt */
     size_t       ring_work_cap_frames;      /* 5760 */

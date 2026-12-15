@@ -22,31 +22,15 @@ fo_status fo_decoder_init(fo_decoder *d, uint32_t channels,
     int err = OPUS_OK;
     d->dec = opus_decoder_create(48000, (int)channels, &err);
     if (!d->dec || err != OPUS_OK) return FO_UNSUPPORTED;
-    d->pcm_f32_cap = FO_MAX_FRAME_48K * 2;
-    d->pcm_f32 = (float *)dec_alloc(&d->alloc, d->pcm_f32_cap * sizeof(float));
-    d->pcm_s16_cap = FO_MAX_FRAME_48K * 2;
-    d->pcm_s16 = (int16_t *)dec_alloc(&d->alloc, d->pcm_s16_cap * sizeof(int16_t));
-    if (!d->pcm_f32 || !d->pcm_s16) {
-        fo_decoder_deinit(d);
-        return FO_OOM;
-    }
+    /* Staging-буфери не потрібні: decode_common пише прямо в буфер
+       викликувача (workflow-підтверджено біт-точно). Економія ~69 КБ
+       heap на декодер і одна memcpy на пакет. */
     return FO_OK;
 }
 
 void fo_decoder_deinit(fo_decoder *d) {
-    fo_allocator a;
     if (!d) return;
-    memset(&a, 0, sizeof(a));
-    a = d->alloc;
     if (d->dec) opus_decoder_destroy(d->dec);
-    if (d->pcm_f32) {
-        if (a.alloc && a.free) a.free(d->pcm_f32, a.user);
-        else free(d->pcm_f32);
-    }
-    if (d->pcm_s16) {
-        if (a.alloc && a.free) a.free(d->pcm_s16, a.user);
-        else free(d->pcm_s16);
-    }
     memset(d, 0, sizeof(*d));
 }
 
@@ -79,24 +63,20 @@ static int64_t decode_common(fo_decoder *d, const uint8_t *pkt, size_t len,
     if (!plc && (!pkt || len == 0)) return FO_INVALID_ARG;
     if (max_frames > FO_MAX_FRAME_48K) max_frames = FO_MAX_FRAME_48K;
 
-    /* libopus: opus_decode() — вихід opus_int16, opus_decode_float() — float*.
-       PLC/FEC вимагають frame_size, кратний 2.5 мс (120 при 48 кГц). */
+    /* Zero-copy: opus_decode* пише прямо в буфер викликувача.
+       Контракт: out має вміщувати max_frames*channels семплів формату
+       out_format із природним вирівнюванням float/int16. */
     int samples = -1;
     if (out_format == FO_PCM_FLOAT) {
         samples = opus_decode_float(d->dec, plc ? NULL : pkt,
-                                    plc ? 0 : (opus_int32)len, d->pcm_f32,
+                                    plc ? 0 : (opus_int32)len, (float *)out,
                                     (int)max_frames, fec);
-        if (samples < 0) return FO_BAD_PACKET;
-        memcpy(out, d->pcm_f32,
-               (size_t)samples * d->channels * sizeof(float));
     } else {
         samples = opus_decode(d->dec, plc ? NULL : pkt,
-                              plc ? 0 : (opus_int32)len, d->pcm_s16,
+                              plc ? 0 : (opus_int32)len, (opus_int16 *)out,
                               (int)max_frames, fec);
-        if (samples < 0) return FO_BAD_PACKET;
-        memcpy(out, d->pcm_s16,
-               (size_t)samples * d->channels * sizeof(int16_t));
     }
+    if (samples < 0) return FO_BAD_PACKET;
     return samples;
 }
 

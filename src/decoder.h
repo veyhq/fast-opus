@@ -19,11 +19,8 @@ typedef struct fo_decoder {
     int          fec_enabled;  /* чи просити FEC при втраті */
     fo_allocator alloc;        /* ефективний алокатор движка */
     int16_t      gain_q78;     /* чинний gain; OPUS_RESET_STATE його скидає, тому зберігаємо і відновлюємо */
-    /* переиспользuемый буфер декодера (max 120 мс при 48 кГц) */
-    float       *pcm_f32;      /* 5760 * 2 */
-    size_t       pcm_f32_cap;
-    int16_t     *pcm_s16;
-    size_t       pcm_s16_cap;
+    /* Декодування zero-copy: PCM пишеться прямо в буфер викликувача,
+       staging-буферів у декодера немає (економія ~69 КБ heap/екземпляр). */
 } fo_decoder;
 
 fo_status fo_decoder_init(fo_decoder *d, uint32_t channels,
@@ -37,6 +34,8 @@ fo_status fo_decoder_set_gain_q78(fo_decoder *d, int16_t q78);
 /*
  * Декодувати пакет. Вихід: interleaved PCM у out (float32 або s16 залежно
  * від out_format), до max_frames фреймів при 48 кГц.
+ * Контракт буфера: місткість >= max_frames*channels семплів, природне
+ * вирівнювання float/int16; буфер не повинен збігатися з pkt.
  * Повертає кількість семплів на канал (>0), FO_BAD_PACKET, FO_INVALID_ARG.
  */
 int64_t fo_decoder_decode(fo_decoder *d,

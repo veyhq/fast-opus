@@ -299,7 +299,8 @@ fo_status fo_play(void *engine_handle) {
 
     if ((e->cfg.flags & FO_FLAG_DECODE_THREAD) && !e->decode_thread_running) {
         FO_ATOMIC_STORE_INT(&e->stop_request, 0);
-        st = fo_thread_start(&e->decode_thread, fo_engine_decode_thread_fn, e, 0);
+        /* Аудіо-пріоритет: потік декодера не повинен програвати CPU рендеру */
+        st = fo_thread_start(&e->decode_thread, fo_engine_decode_thread_fn, e, 1);
         if (st != FO_OK) { fo_mutex_unlock(&e->mutex); return st; }
         e->decode_thread_running = 1;
     }

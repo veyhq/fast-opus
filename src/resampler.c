@@ -63,13 +63,13 @@ fo_status fo_resampler_init(fo_resampler *r, uint32_t in_rate, uint32_t out_rate
     r->quality = q;
 
     if (in_rate == out_rate) {
-        /* паспортне копіювання, ядро/історія не потрібні */
+        /* Паспортне копіювання: ядро й історія не потрібні взагалі
+           (раніше виділялось/занулялось 64 кадри історії, що ніколи
+           не читалась у цій гілці process()). */
         r->kernel = NULL;
-        r->hist_frames = 64;
-        r->history = (float *)res_alloc(&r->alloc,
-                                         (size_t)r->hist_frames * channels * sizeof(float));
-        if (!r->history) return FO_OOM;
-        memset(r->history, 0, (size_t)r->hist_frames * channels * sizeof(float));
+        r->history = NULL;
+        r->hist_frames = 0;
+        r->hist_write = 0;
         return FO_OK;
     }
 
@@ -127,7 +127,7 @@ void fo_resampler_deinit(fo_resampler *r) {
 }
 
 void fo_resampler_reset(fo_resampler *r) {
-    if (r && r->history)
+    if (r && r->history && r->hist_frames > 0)
         memset(r->history, 0, (size_t)r->hist_frames * r->channels * sizeof(float));
     if (r) r->hist_write = 0;
 }

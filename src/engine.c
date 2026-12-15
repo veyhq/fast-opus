@@ -74,16 +74,8 @@ fo_status fo_engine_create(fo_engine **out, const fo_config *cfg_in) {
                       e->cfg.ring_frames, &e->alloc);
     if (st != FO_OK) { free(e); return st; }
 
-    /* буфер ресемплу: оцінка виходу = 5760 * out/in + запас */
+    /* буфер ресемплу: оцінка виходу = 5760 * out/in + малий запас */
     double ratio = (double)e->cfg.target_sample_rate / 48000.0;
-    e->resample_out_cap_frames = (size_t)(5760.0 * ratio) + 8192;
-    e->resample_out = e_alloc(e, e->resample_out_cap_frames * e->cfg.channels *
-                                 (e->cfg.format == FO_PCM_FLOAT ? sizeof(float) : sizeof(int16_t)));
-    if (!e->resample_out) {
-        fo_ring_deinit(&e->ring, &e->alloc);
-        free(e);
-        return FO_OOM;
-    }
 
     /* Робочі буфери upmix/ресемплу: 5760 фреймів достатньо для одного пакета
        (120 мс). Формат ring_work = dec_fmt, який залежить від cfg; виділяємо
@@ -94,12 +86,11 @@ fo_status fo_engine_create(fo_engine **out, const fo_config *cfg_in) {
                           e->cfg.format == FO_PCM_S16) ? sizeof(int16_t) : sizeof(float);
         e->ring_work_cap_frames = 5760;
         e->ring_work = e_alloc(e, e->ring_work_cap_frames * e->cfg.channels * work_es);
-        e->ring_work_resample_cap_frames = (size_t)(5760.0 * ratio) + 8192;
+        e->ring_work_resample_cap_frames = (size_t)(5760.0 * ratio) + 256;
         e->ring_work_resample_buf = e_alloc(e,
             e->ring_work_resample_cap_frames * e->cfg.channels *
             (e->cfg.format == FO_PCM_FLOAT ? sizeof(float) : sizeof(int16_t)));
         if (!e->ring_work || !e->ring_work_resample_buf) {
-            e_free(e, e->resample_out);
             e_free(e, e->ring_work);
             e_free(e, e->ring_work_resample_buf);
             fo_ring_deinit(&e->ring, &e->alloc);
@@ -111,7 +102,8 @@ fo_status fo_engine_create(fo_engine **out, const fo_config *cfg_in) {
     st = fo_mutex_init(&e->mutex);
     if (st != FO_OK) {
         fo_ring_deinit(&e->ring, &e->alloc);
-        e_free(e, e->resample_out);
+        e_free(e, e->ring_work);
+        e_free(e, e->ring_work_resample_buf);
         free(e);
         return st;
     }
@@ -142,7 +134,6 @@ void fo_engine_destroy(fo_engine *e) {
     fo_demux_free(&e->demux);
     if (e->io.buf) { e_free(e, e->io.buf); e->io.buf = NULL; e->io.buf_cap = 0; }
     e_free(e, e->file_buf);
-    e_free(e, e->resample_out);
     e_free(e, e->ring_work);
     e_free(e, e->ring_work_resample_buf);
     fo_ring_deinit(&e->ring, &e->alloc);
@@ -312,7 +303,15 @@ static int64_t decode_and_enqueue(fo_engine *e, const uint8_t *pkt, size_t len)
                                         e->ring_work_resample_cap_frames,
                                         e->cfg.format);
     } else {
-        /* паспорт: upmix у тимчасовий робочий буфер, потім у кільце */
+        /* Паспортний шлях: каналність збігається — кільце напряму з tmp,
+           без проміжної upmix-копії (економія memcpy на пакет). */
+        if (e->stream_channels == e->work_channels) {
+            produced = n;
+            uint64_t w = fo_ring_write(&e->ring, dec_out, (uint64_t)n);
+            if ((uint64_t)n > w) FO_ATOMIC_FETCH_ADD_U64(&e->st_samples_dropped, n - (int64_t)w);
+            FO_ATOMIC_FETCH_ADD_U64(&e->total_decoded_frames, (uint64_t)n);
+            return (int64_t)w > 0 ? FO_OK : FO_OVERFLOW;
+        }
         fo_engine_upmix_block(e, dec_out, dec_fmt, (size_t)n, e->ring_work);
         produced = n;
         uint64_t w = fo_ring_write(&e->ring, e->ring_work, (uint64_t)n);
