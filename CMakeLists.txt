@@ -20,6 +20,7 @@ option(FASTOPUS_TESTS "Юніт-тести CTest" ON)
 option(FASTOPUS_STATIC_RUNTIME "Статичний CRT (MSVC /MT) для повної портативності" OFF)
 option(FASTOPUS_NATIVE "Оптимізувати під поточний CPU (-march=native / /arch:AVX2); артефакт непереносимий" OFF)
 option(FASTOPUS_LTO "Міжмодульна оптимізація (LTO) для opus+fastopus" ON)
+option(FASTOPUS_DECODE_ONLY "Пропускати encoder-only TU libopus (менший бінарь; тести з енкодером вимикаються)" OFF)
 
 # ---------------------------------------------------------------- libopus ---
 # Вендорений libopus 1.5.2 збираємо статично і вшиваємо в libfastopus:
@@ -36,6 +37,14 @@ set(OPUS_OSCE                  OFF CACHE BOOL "" FORCE)
 # HARDENING додає ~20 перевірок стану на кожен кадр CELT без впливу на вихід;
 # для продакшн-збірки вимикаємо (ASAN/fuzz збірки можуть увімкнути вручну).
 set(OPUS_HARDENING             OFF CACHE BOOL "" FORCE)
+# Закріпити stack-scratch режим: NONTHREADSAFE_PSEUDOSTACK не є
+# потокобезпечним за замовчуванням у старих конфігах; MSVC — alloca,
+# POSIX — variable-length arrays. Гард нижче після add_subdirectory.
+if(MSVC)
+  set(OPUS_USE_ALLOCA ON CACHE BOOL "" FORCE)
+elseif(NOT EMSCRIPTEN)
+  set(OPUS_VAR_ARRAYS ON CACHE BOOL "" FORCE)
+endif()
 if(FASTOPUS_NATIVE)
   # Не покладатися лише на RTCD: прес'мимо SSE4.1/AVX2 напряму в libopus.
   set(OPUS_X86_PRESUME_SSE     ON  CACHE BOOL "" FORCE)
@@ -45,6 +54,29 @@ if(FASTOPUS_NATIVE)
 endif()
 add_subdirectory(third_party/opus opus-build)
 # libopus сам створює ціль `opus` і alias `Opus::opus` — повторно не створюємо.
+
+if(OPUS_NONTHREADSAFE_PSEUDOSTACK)
+  message(FATAL_ERROR "fast-opus: OPUS_NONTHREADSAFE_PSEUDOSTACK увімкнено в libopus — "
+                      "непотокобезпечно для decode-thread/мульти-екземплярів; "
+                      "потрібен VAR_ARRAYS або USE_ALLOCA (уже виставлено вище)")
+endif()
+message(STATUS "fast-opus: opus stack scratch = "
+  "$<IF:$<BOOL:${OPUS_USE_ALLOCA}>,alloca,$<IF:$<BOOL:${OPUS_VAR_ARRAYS}>,vararrays,default>>")
+
+# Decode-only варіант: вирізати encoder-only TU із цілі opus (менший артефакт,
+# менше коду в памʼяті). Тести/приклади з енкодером при цьому не збираються.
+if(FASTOPUS_DECODE_ONLY)
+  get_target_property(_opus_srcs opus SOURCES)
+  set(_enc_only
+    "src/opus_encoder.c" "src/opus_multistream_encoder.c" "src/repacketizer.c")
+  foreach(_f IN LISTS _enc_only)
+    list(REMOVE_ITEM _opus_srcs "${_f}")
+  endforeach()
+  set_target_properties(opus PROPERTIES SOURCES "${_opus_srcs}")
+  set(FASTOPUS_TESTS OFF CACHE BOOL "" FORCE)
+  set(FASTOPUS_EXAMPLES OFF CACHE BOOL "" FORCE)
+  message(STATUS "fast-opus: DECODE_ONLY — encoder TU вирізано, тести/приклади вимкнено")
+endif()
 
 # ------------------------------------------------------- оптимізація opus ---
 # Сорци libopus НЕ патчимо (ризик коректності/сумісності вищий за виграш);

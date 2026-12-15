@@ -46,51 +46,45 @@ fo_status fo_push_opus_packet(void *engine_handle,
  * PLC-синтез із libopus не гарантує гладких стиків; лінійний fade-out до
  * нуля на останніх 5 мс кадру прибирає клацання при втраті пакетів.
  */
-static void apply_volume_pcm(fo_engine *e, void *data, fo_pcm_format fmt,
-                             uint32_t channels, size_t frames)
-{
-    int vol = FO_ATOMIC_LOAD_INT(&e->volume_q15);
-    if (vol == 32768 || frames == 0) return;
-    {
-        float g = (float)vol / 32768.0f;
-        size_t total = frames * channels;
-        size_t i;
-        if (fmt == FO_PCM_FLOAT) {
-            float *p = (float *)data;
-            for (i = 0; i < total; ++i) p[i] *= g;
-        } else {
-            int16_t *p = (int16_t *)data;
-            for (i = 0; i < total; ++i) {
-                int v = (int)p[i] * vol / 32768;
-                if (v > 32767) v = 32767;
-                if (v < -32768) v = -32768;
-                p[i] = (int16_t)v;
-            }
-        }
-    }
-}
-
-static void apply_fade_out(void *data, fo_pcm_format fmt, uint32_t channels,
-                           size_t frames, size_t fade_frames)
+/* Volume + fade одним проходом (workflow SAFE): перші frames-fade —
+   лише volume, останні fade — volume, домножене на лінійний спад. */
+static void apply_volume_fade_pcm(int vol_q15, void *data, fo_pcm_format fmt,
+                                  uint32_t channels, size_t frames,
+                                  size_t fade_frames)
 {
     size_t i, start;
-    if (fade_frames == 0 || frames == 0) return;
+    if (frames == 0) return;
     if (fade_frames > frames) fade_frames = frames;
     start = frames - fade_frames;
     if (fmt == FO_PCM_FLOAT) {
         float *p = (float *)data;
-        for (i = start; i < frames; ++i) {
-            float g = 1.0f - (float)(i - start) / (float)fade_frames;
+        float g = (float)vol_q15 / 32768.0f;
+        for (i = 0; i < start; ++i) {
             uint32_t c;
             for (c = 0; c < channels; ++c) p[i * channels + c] *= g;
         }
+        for (i = start; i < frames; ++i) {
+            float fg = g * (1.0f - (float)(i - start) / (float)fade_frames);
+            uint32_t c;
+            for (c = 0; c < channels; ++c) p[i * channels + c] *= fg;
+        }
     } else {
         int16_t *p = (int16_t *)data;
-        for (i = start; i < frames; ++i) {
-            int g_q15 = 32768 - (int)(((uint64_t)(i - start) * 32768u) / fade_frames);
+        for (i = 0; i < start; ++i) {
             uint32_t c;
             for (c = 0; c < channels; ++c) {
-                int v = (int)p[i * channels + c] * g_q15 / 32768;
+                int v = (int)p[i * channels + c] * vol_q15 / 32768;
+                if (v > 32767) v = 32767;
+                if (v < -32768) v = -32768;
+                p[i * channels + c] = (int16_t)v;
+            }
+        }
+        for (i = start; i < frames; ++i) {
+            int fade_q15 = 32768 - (int)(((uint64_t)(i - start) * 32768u) / fade_frames);
+            int eff = vol_q15 * fade_q15 / 32768;
+            uint32_t c;
+            for (c = 0; c < channels; ++c) {
+                int v = (int)p[i * channels + c] * eff / 32768;
                 p[i * channels + c] = (int16_t)v;
             }
         }
@@ -103,16 +97,18 @@ fo_status fo_decode_plc(void *engine_handle, uint32_t frame_size) {
     if (!e->decoder_ready) return FO_NOT_OPEN;
     fo_pcm_format dec_fmt = (e->cfg.target_sample_rate == 48000 && e->cfg.format == FO_PCM_S16)
                             ? FO_PCM_S16 : FO_PCM_FLOAT;
-    void *dec_out = (dec_fmt == FO_PCM_FLOAT) ? (void *)e->tmp_f32 : (void *)e->tmp_s16;
+    /* PLC прямо в ring_work за збігу каналів; інакше tmp + upmix */
+    int same_ch = (e->stream_channels == e->work_channels);
+    void *dec_out = same_ch ? e->ring_work
+                            : (dec_fmt == FO_PCM_FLOAT ? (void *)e->tmp_f32 : (void *)e->tmp_s16);
     int64_t n = fo_decoder_plc(&e->decoder, dec_out, frame_size, dec_fmt);
     if (n < 0) return (fo_status)n;
     FO_ATOMIC_FETCH_ADD_U64(&e->st_plc, (uint64_t)n);
-    apply_volume_pcm(e, dec_out, dec_fmt, e->stream_channels, (size_t)n);
-    apply_fade_out(dec_out, dec_fmt, e->work_channels > 0 ? e->stream_channels : e->cfg.channels,
-                   (size_t)n, 240 /* 5 мс */);
+    apply_volume_fade_pcm(FO_ATOMIC_LOAD_INT(&e->volume_q15), dec_out, dec_fmt,
+                          e->stream_channels, (size_t)n, 240 /* 5 мс */);
     if (e->cfg.target_sample_rate != 48000) {
-        /* upmix через тимчасовий буфер движка (той самий, що decode_and_enqueue) */
-        fo_engine_upmix_block(e, dec_out, dec_fmt, (size_t)n, e->ring_work);
+        if (!same_ch)
+            fo_engine_upmix_block(e, dec_out, dec_fmt, (size_t)n, e->ring_work);
         int64_t produced = fo_resampler_process(
             &e->resampler, e->ring_work, (size_t)n, dec_fmt,
             e->ring_work_resample_buf, e->ring_work_resample_cap_frames, e->cfg.format);
@@ -120,8 +116,12 @@ fo_status fo_decode_plc(void *engine_handle, uint32_t frame_size) {
         uint64_t w = fo_ring_write(&e->ring, e->ring_work_resample_buf, (uint64_t)produced);
         (void)w;
     } else {
-        fo_engine_upmix_block(e, dec_out, dec_fmt, (size_t)n, e->ring_work);
-        uint64_t w = fo_ring_write(&e->ring, e->ring_work, (uint64_t)n);
+        const void *ring_src = dec_out;
+        if (!same_ch) {
+            fo_engine_upmix_block(e, dec_out, dec_fmt, (size_t)n, e->ring_work);
+            ring_src = e->ring_work;
+        }
+        uint64_t w = fo_ring_write(&e->ring, ring_src, (uint64_t)n);
         (void)w;
     }
     return FO_OK;
@@ -220,6 +220,55 @@ fo_status fo_open_source(void *engine_handle, const fo_source *src) {
     fo_engine *e = cast(engine_handle);
     if (!e || !src) return FO_INVALID_ARG;
     return fo_engine_open_source(e, src);
+}
+
+fo_status fo_enqueue_file(void *engine_handle, const char *path) {
+    fo_engine *e = cast(engine_handle);
+    if (!e || !path) return FO_INVALID_ARG;
+    if (!e->opened) return FO_NOT_OPEN;
+    size_t len = strlen(path);
+    char *copy = (char *)(e->alloc.alloc ? e->alloc.alloc(len + 1, e->alloc.user)
+                                         : malloc(len + 1));
+    if (!copy) return FO_OOM;
+    memcpy(copy, path, len + 1);
+    if (e->next_path) {
+        if (e->alloc.free) e->alloc.free(e->next_path, e->alloc.user);
+        else free(e->next_path);
+    }
+    e->next_path = copy;
+    e->next_path_len = len;
+    return FO_OK;
+}
+
+/* Gapless advance: відкрити наступний файл замість поточного на EOF.
+   Викликається з pull-шляху під м'ютексом; сама читає файл через
+   fo_open_file-логіку напряму (без повторного захоплення м'ютекса). */
+fo_status fo_gapless_advance(fo_engine *e) {
+    char *path = e->next_path;
+    e->next_path = NULL;
+    e->next_path_len = 0;
+    if (!path) return FO_NOT_OPEN;
+    FILE *f = fopen(path, "rb");
+    if (!f) { free(path); return FO_NOT_OPEN; }
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); free(path); return FO_NOT_OPEN; }
+    long sz = ftell(f);
+    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); free(path); return FO_NOT_OPEN; }
+    uint8_t *buf = (uint8_t *)(e->alloc.alloc ? e->alloc.alloc((size_t)sz > 0 ? (size_t)sz : 1, e->alloc.user)
+                                              : malloc((size_t)sz > 0 ? (size_t)sz : 1));
+    if (!buf) { fclose(f); free(path); return FO_OOM; }
+    if (sz > 0 && fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        if (e->alloc.free) e->alloc.free(buf, e->alloc.user); else free(buf);
+        fclose(f); free(path); return FO_NOT_OPEN;
+    }
+    fclose(f);
+    free(path);
+    if (e->file_buf) {
+        if (e->alloc.free) e->alloc.free(e->file_buf, e->alloc.user);
+        else free(e->file_buf);
+    }
+    e->file_buf = buf;
+    e->file_size = (size_t)sz;
+    return fo_engine_open_memory(e, buf, (size_t)sz);
 }
 
 fo_status fo_close_source(void *engine_handle) {
@@ -447,6 +496,20 @@ fo_status fo_set_event_callback(void *engine_handle,
 
 uint32_t fo_version(void) {
     return (FO_VERSION_MAJOR << 16) | (FO_VERSION_MINOR << 8) | FO_VERSION_PATCH;
+}
+
+uint32_t fo_list_devices(fo_device_info *devs, uint32_t cap) {
+    const fo_output_vtable *vt = fo_output_platform();
+    if (!vt || !vt->list_devices || !devs || cap == 0) return 0;
+    return vt->list_devices(devs, cap);
+}
+
+fo_status fo_get_tags(void *engine_handle, fo_tags *out) {
+    fo_engine *e = cast(engine_handle);
+    if (!e || !out) return FO_INVALID_ARG;
+    if (!e->tags_ready) return FO_NOT_OPEN;
+    *out = e->tags;
+    return FO_OK;
 }
 
 fo_platform_kind fo_platform(void) {

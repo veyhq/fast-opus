@@ -133,6 +133,7 @@ void fo_engine_destroy(fo_engine *e) {
     if (e->resampler_ready) fo_resampler_deinit(&e->resampler);
     fo_demux_free(&e->demux);
     if (e->io.buf) { e_free(e, e->io.buf); e->io.buf = NULL; e->io.buf_cap = 0; }
+    e_free(e, e->next_path);
     e_free(e, e->file_buf);
     e_free(e, e->ring_work);
     e_free(e, e->ring_work_resample_buf);
@@ -228,18 +229,26 @@ fo_status fo_engine_open_source(fo_engine *e, const fo_source *src) {
 /* --------------------------------------------------- декод один пакет у кільце */
 /*
  * Один PCM-блок у робочій канальності (work_channels), готовий до ресемплера
- * або кільця. Mono-потік (§) дублюється в stereo (L=R), stereo→mono береться
- * тільки перший канал. Буфер tmp_* тримає stream_channels семплів/фрейм, тож
- * out (resample_out або ring-копія) має бути frames*work_channels елементів —
- * саме стільки виділено в create().
+ * або кільця, із ЗАСТОСОВАНИМ volume за один прохід (fused копія+gain;
+ * раніше volume був окремим RMW-проходом по tmp — workflow SAFE).
+ * Mono→stereo дублюється, stereo→mono — даунмікс (L+R)/2.
+ * vol_q15: 32768 = нейтрально (чистий memcpy/копія без множення).
  */
-void fo_engine_upmix_block(fo_engine *e, const void *src_pcm,
-                           fo_pcm_format fmt, size_t frames, void *dst_pcm)
+static int16_t clamp_s16(int v) {
+    if (v > 32767) v = 32767;
+    if (v < -32768) v = -32768;
+    return (int16_t)v;
+}
+
+void fo_engine_upmix_block_v(fo_engine *e, const void *src_pcm,
+                             fo_pcm_format fmt, size_t frames,
+                             void *dst_pcm, int vol_q15)
 {
     uint32_t sc = e->stream_channels;
     uint32_t wc = e->work_channels;
     size_t i;
-    if (sc == wc) {
+    float g = (float)vol_q15 / 32768.0f;
+    if (sc == wc && vol_q15 == 32768) {
         size_t es = (fmt == FO_PCM_FLOAT) ? sizeof(float) : sizeof(int16_t);
         memcpy(dst_pcm, src_pcm, frames * wc * es);
         return;
@@ -247,19 +256,37 @@ void fo_engine_upmix_block(fo_engine *e, const void *src_pcm,
     if (fmt == FO_PCM_FLOAT) {
         const float *s = (const float *)src_pcm;
         float *d = (float *)dst_pcm;
-        for (i = 0; i < frames; ++i) {
-            if (sc == 1 && wc == 2) { d[2 * i] = s[i]; d[2 * i + 1] = s[i]; }
-            /* stereo→mono: даунмікс (L+R)/2, не лише лівий канал */
-            else d[i] = 0.5f * (s[2 * i] + s[2 * i + 1]);
+        if (sc == wc) {
+            size_t total = frames * wc;
+            for (i = 0; i < total; ++i) d[i] = s[i] * g;
+        } else if (sc == 1) {
+            for (i = 0; i < frames; ++i) { float v = s[i] * g; d[2 * i] = v; d[2 * i + 1] = v; }
+        } else {
+            for (i = 0; i < frames; ++i)
+                d[i] = 0.5f * (s[2 * i] + s[2 * i + 1]) * g;
         }
     } else {
         const int16_t *s = (const int16_t *)src_pcm;
         int16_t *d = (int16_t *)dst_pcm;
-        for (i = 0; i < frames; ++i) {
-            if (sc == 1 && wc == 2) { d[2 * i] = s[i]; d[2 * i + 1] = s[i]; }
-            else d[i] = (int16_t)(((int)s[2 * i] + (int)s[2 * i + 1]) / 2);
+        if (sc == wc) {
+            size_t total = frames * wc;
+            for (i = 0; i < total; ++i) d[i] = clamp_s16((int)s[i] * vol_q15 / 32768);
+        } else if (sc == 1) {
+            for (i = 0; i < frames; ++i) {
+                int16_t v = clamp_s16((int)s[i] * vol_q15 / 32768);
+                d[2 * i] = v; d[2 * i + 1] = v;
+            }
+        } else {
+            for (i = 0; i < frames; ++i)
+                d[i] = clamp_s16(((int)s[2 * i] + (int)s[2 * i + 1]) / 2 * vol_q15 / 32768);
         }
     }
+}
+
+void fo_engine_upmix_block(fo_engine *e, const void *src_pcm,
+                           fo_pcm_format fmt, size_t frames, void *dst_pcm)
+{
+    fo_engine_upmix_block_v(e, src_pcm, fmt, frames, dst_pcm, 32768);
 }
 
 static int64_t decode_and_enqueue(fo_engine *e, const uint8_t *pkt, size_t len)
@@ -269,7 +296,11 @@ static int64_t decode_and_enqueue(fo_engine *e, const uint8_t *pkt, size_t len)
        при ресемплі завжди float на вході ресемплера. */
     fo_pcm_format dec_fmt = (e->cfg.target_sample_rate == 48000 && e->cfg.format == FO_PCM_S16)
                             ? FO_PCM_S16 : FO_PCM_FLOAT;
-    void *dec_out = (dec_fmt == FO_PCM_FLOAT) ? (void *)e->tmp_f32 : (void *)e->tmp_s16;
+    /* Zero-copy у ring_work, коли каналність збігається (workflow SAFE):
+       tmp лишається fallback-буфером для канального мапінгу. */
+    int same_ch = (e->stream_channels == e->work_channels);
+    void *dec_out = same_ch ? e->ring_work
+                            : (dec_fmt == FO_PCM_FLOAT ? (void *)e->tmp_f32 : (void *)e->tmp_s16);
     int64_t n = fo_decoder_decode(&e->decoder, pkt, len, dec_out, 5760, dec_fmt, 0);
     if (n < 0) {
         FO_ATOMIC_FETCH_ADD_U64(&e->st_dropped, 1);
@@ -282,10 +313,10 @@ static int64_t decode_and_enqueue(fo_engine *e, const uint8_t *pkt, size_t len)
         uint32_t drop = e->pre_skip_left < (uint32_t)n ? e->pre_skip_left : (uint32_t)n;
         uint32_t ch = e->stream_channels;
         if (dec_fmt == FO_PCM_FLOAT) {
-            float *f = e->tmp_f32;
+            float *f = (float *)dec_out;
             memmove(f, f + (size_t)drop * ch, (size_t)(n - (int64_t)drop) * ch * sizeof(float));
         } else {
-            int16_t *s = e->tmp_s16;
+            int16_t *s = (int16_t *)dec_out;
             memmove(s, s + (size_t)drop * ch, (size_t)(n - (int64_t)drop) * ch * sizeof(int16_t));
         }
         n -= (int64_t)drop;
@@ -293,49 +324,29 @@ static int64_t decode_and_enqueue(fo_engine *e, const uint8_t *pkt, size_t len)
         if (n == 0) return FO_OK; /* увесь пакет був пре-скіпом */
     }
 
-    /* гучність: застосовуємо тут (до ресемплу), потім ресемплер */
-    {
-        int vol = FO_ATOMIC_LOAD_INT(&e->volume_q15);
-        if (vol != 32768) {
-            float g = (float)vol / 32768.0f;
-            if (dec_fmt == FO_PCM_FLOAT) {
-                size_t total = (size_t)n * e->stream_channels;
-                size_t i;
-                for (i = 0; i < total; ++i) e->tmp_f32[i] *= g;
-            } else {
-                size_t total = (size_t)n * e->stream_channels;
-                size_t i;
-                for (i = 0; i < total; ++i) {
-                    int v = (int)e->tmp_s16[i] * vol / 32768;
-                    if (v > 32767) v = 32767;
-                    if (v < -32768) v = -32768;
-                    e->tmp_s16[i] = (int16_t)v;
-                }
-            }
-        }
-    }
-
+    int vol = FO_ATOMIC_LOAD_INT(&e->volume_q15);
     int64_t produced = 0;
     if (e->cfg.target_sample_rate != 48000) {
-        fo_engine_upmix_block(e, dec_out, dec_fmt, (size_t)n, e->ring_work);
+        if (!same_ch)
+            fo_engine_upmix_block_v(e, dec_out, dec_fmt, (size_t)n, e->ring_work, vol);
+        else if (vol != 32768)
+            fo_engine_upmix_block_v(e, dec_out, dec_fmt, (size_t)n, dec_out, vol);
         produced = fo_resampler_process(&e->resampler, e->ring_work, (size_t)n,
                                         dec_fmt /* resampler прийме float і s16 через конверсію */,
                                         e->ring_work_resample_buf,
                                         e->ring_work_resample_cap_frames,
                                         e->cfg.format);
     } else {
-        /* Паспортний шлях: каналність збігається — кільце напряму з tmp,
-           без проміжної upmix-копії (економія memcpy на пакет). */
-        if (e->stream_channels == e->work_channels) {
-            produced = n;
-            uint64_t w = fo_ring_write(&e->ring, dec_out, (uint64_t)n);
-            if ((uint64_t)n > w) FO_ATOMIC_FETCH_ADD_U64(&e->st_samples_dropped, n - (int64_t)w);
-            FO_ATOMIC_FETCH_ADD_U64(&e->total_decoded_frames, (uint64_t)n);
-            return (int64_t)w > 0 ? FO_OK : FO_OVERFLOW;
+        /* Паспорт: кільце напряму з ring_work (sc==wc) або fused upmix+volume */
+        const void *ring_src = dec_out;
+        if (!same_ch) {
+            fo_engine_upmix_block_v(e, dec_out, dec_fmt, (size_t)n, e->ring_work, vol);
+            ring_src = e->ring_work;
+        } else if (vol != 32768) {
+            fo_engine_upmix_block_v(e, dec_out, dec_fmt, (size_t)n, dec_out, vol);
         }
-        fo_engine_upmix_block(e, dec_out, dec_fmt, (size_t)n, e->ring_work);
         produced = n;
-        uint64_t w = fo_ring_write(&e->ring, e->ring_work, (uint64_t)n);
+        uint64_t w = fo_ring_write(&e->ring, ring_src, (uint64_t)n);
         if ((uint64_t)n > w) FO_ATOMIC_FETCH_ADD_U64(&e->st_samples_dropped, n - (int64_t)w);
         FO_ATOMIC_FETCH_ADD_U64(&e->total_decoded_frames, (uint64_t)n);
         return (int64_t)w > 0 ? FO_OK : FO_OVERFLOW;
@@ -355,6 +366,14 @@ int64_t fo_engine_pull_one_packet(fo_engine *e) {
     int64_t granule = -1;
     int64_t plen = fo_demux_next_packet(&e->demux, &e->io, &pkt, &granule);
     if (plen == 0) {
+        /* Gapless: якщо є наступний трек у черзі — відкриваємо його
+           замість ENDED (без паузи рендеру; prefill робить supply). */
+        if (e->next_path && e->next_path[0]) {
+            if (fo_gapless_advance(e) == FO_OK) {
+                FO_ATOMIC_STORE_INT(&e->eof, 0);
+                return fo_engine_pull_one_packet(e); /* одразу перший пакет наступного */
+            }
+        }
         if (!FO_ATOMIC_EXCHANGE_INT(&e->eof, 1)) {
             /* Чесний кінець: стан ENDED, щоб хости (і play) не крутилися
                вічно на тиші; supply після цього лише дозаповнює тишею. */
@@ -379,8 +398,13 @@ int64_t fo_engine_pull_one_packet(fo_engine *e) {
            декодер уже готовий (seek зберігає head) — падаємо нижче. */
         if (!e->decoder_ready) return 1;
     }
-    if (plen >= 8 && (memcmp(pkt, "OpusTags", 8) == 0 ||
-                      memcmp(pkt, "OpusHead", 8) == 0)) return 1;
+    if (plen >= 8 && memcmp(pkt, "OpusTags", 8) == 0) {
+        if (!e->tags_ready &&
+            fo_opus_tags_parse(pkt, (size_t)plen, &e->tags) == FO_OK)
+            e->tags_ready = 1;
+        return 1;
+    }
+    if (plen >= 8 && memcmp(pkt, "OpusHead", 8) == 0) return 1;
 
     return decode_and_enqueue(e, pkt, (size_t)plen);
 }

@@ -80,6 +80,10 @@ typedef struct fo_engine {
     fo_atomic_u64 total_played_frames;
     double           duration_seconds; /* -1 = невідомо (скан при open) */
 
+    /* метадані OpusTags (парсяться pull-шляхом при першому пакеті) */
+    fo_tags      tags;
+    int          tags_ready;
+
     /* плеєр */
     fo_output   *output;
     fo_thread    decode_thread;
@@ -87,6 +91,10 @@ typedef struct fo_engine {
     fo_mutex     mutex;          /* контрольні операції (open/seek/play) */
     fo_event_fn  event_fn;
     void        *event_user;
+
+    /* gapless-черга: шлях наступного треку (копія), відкривається на EOF */
+    char        *next_path;
+    size_t       next_path_len;
 
     /* допоміжні */
     uint8_t     *file_buf;       /* буфер для fo_open_file (весь файл) */
@@ -101,6 +109,8 @@ void      fo_engine_destroy(fo_engine *e);
 /* --- внутрішні операції (викликає fast_opus.c під м'ютексом) --- */
 /* Відкрити джерело в пам'яті (data не копіюється) або через callback. */
 fo_status fo_engine_open_memory(fo_engine *e, const uint8_t *data, size_t len);
+/* Gapless advance: відкрити наступний файл черги замість поточного. */
+fo_status fo_gapless_advance(fo_engine *e);
 fo_status fo_engine_open_source(fo_engine *e, const fo_source *src);
 /* Заповнити кільце одним пакетом із демультиплексора. 1=пакет був, 0=EOF. */
 int64_t   fo_engine_pull_one_packet(fo_engine *e);
@@ -110,6 +120,9 @@ int64_t   fo_engine_push_packet_internal(fo_engine *e,
 /* Канальне мапінгування одного блоку в робочу канальність (mono->stereo тощо). */
 void      fo_engine_upmix_block(fo_engine *e, const void *src_pcm, fo_pcm_format fmt,
                                 size_t frames, void *dst_pcm);
+/* Те саме + volume за один прохід (fused). vol_q15: 32768 = нейтрально. */
+void      fo_engine_upmix_block_v(fo_engine *e, const void *src_pcm, fo_pcm_format fmt,
+                                  size_t frames, void *dst_pcm, int vol_q15);
 /* Supply-колбек для потоків рендеру пристроїв: тягне PCM у dst. */
 int64_t   fo_engine_supply(void *user, void *dst, size_t frames, fo_pcm_format fmt);
 /* Фоновий потік декодера (FO_FLAG_DECODE_THREAD). */
