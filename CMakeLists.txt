@@ -55,7 +55,7 @@ add_library(fastopus ${_ftype}
 # збірка не розходилися. iOS не підтримується.
 if(WIN32)
   target_sources(fastopus PRIVATE src/output/output_wasapi.c src/output/wasapi_guids.c)
-  target_link_libraries(fastopus PRIVATE ole32 avrt)
+  target_link_libraries(fastopus PRIVATE ole32 avrt winmm)
   if(FASTOPUS_WASAPI_DEBUG)
     target_compile_definitions(fastopus PRIVATE FO_WASAPI_DEBUG=1)
   endif()

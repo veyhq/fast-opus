@@ -20,6 +20,7 @@
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <mmsystem.h>
 #include <avrt.h>
 
 #include "output.h"
@@ -49,6 +50,11 @@ struct fo_output {
     WAVEFORMATEX *mix_fmt;
     int com_owned;   /* 1 якщо CoInitializeEx цього потоку успішний (треба CoUninitialize) */
     HMODULE mmdevapi_dll; /* завантажена вручну, якщо клас не зареєстровано */
+    int winmm_fallback;   /* 1 — працює legacy waveOut, не WASAPI */
+    HWAVEOUT wmm_dev;
+    WAVEHDR *wmm_hdr;     /* [4] на winmm-шляху */
+    uint8_t **wmm_buf;    /* [4] */
+    int *wmm_prepared;    /* [4] */
 };
 
 /* COM-освобождение через vtable IUnknown */
@@ -258,18 +264,72 @@ static void cleanup_failed_open(fo_output *o, IMMDevice *dev) {
     o->device = NULL;
 }
 
+/* Подія winmm: драйвер сигналізує WOM_DONE на цьому хендлі. */
+static HANDLE wmm_done_event = NULL;
+static void CALLBACK wmm_callback(HWAVEOUT hwo, UINT uMsg, DWORD_PTR dwInstance,
+                                  DWORD_PTR dwParam1, DWORD_PTR dwParam2) {
+    (void)hwo; (void)dwInstance; (void)dwParam1; (void)dwParam2;
+    if (uMsg == WOM_DONE && wmm_done_event) SetEvent(wmm_done_event);
+}
+
+/* winmm-fallback: відкрити waveOut напряму (WAVE_MAPPER, потім кожен). */
+static fo_status wasapi_open_winmm_fallback(fo_output *o, const fo_output_desc *desc) {
+    if (!wmm_done_event) {
+        wmm_done_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (!wmm_done_event) return FO_DEVICE_ERROR;
+    }
+    WAVEFORMATEX wf;
+    memset(&wf, 0, sizeof(wf));
+    wf.wFormatTag = (desc->format == FO_PCM_FLOAT) ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
+    wf.nChannels = (WORD)desc->channels;
+    wf.nSamplesPerSec = desc->sample_rate;
+    wf.wBitsPerSample = (desc->format == FO_PCM_FLOAT) ? 32 : 16;
+    wf.nBlockAlign = (WORD)(desc->channels * (wf.wBitsPerSample / 8));
+    wf.nAvgBytesPerSec = wf.nSamplesPerSec * wf.nBlockAlign;
+    wf.cbSize = 0;
+
+    MMRESULT mr = waveOutOpen(&o->wmm_dev, WAVE_MAPPER, &wf,
+                              (DWORD_PTR)wmm_callback, 0,
+                              CALLBACK_FUNCTION | CALLBACK_EVENT);
+    if (mr == MMSYSERR_NOERROR) { o->winmm_fallback = 1; return FO_OK; }
+    {
+        UINT n = waveOutGetNumDevs();
+        UINT i;
+        for (i = 0; i < n; ++i) {
+            mr = waveOutOpen(&o->wmm_dev, i, &wf,
+                             (DWORD_PTR)wmm_callback, 0,
+                             CALLBACK_FUNCTION | CALLBACK_EVENT);
+            if (mr == MMSYSERR_NOERROR) { o->winmm_fallback = 1; return FO_OK; }
+        }
+    }
+    return FO_DEVICE_ERROR;
+}
+
 static fo_status wasapi_open(fo_output **out, const fo_output_desc *desc) {
     if (!out || !desc) return FO_INVALID_ARG;
     fo_output *o = (fo_output *)calloc(1, sizeof(*o));
     if (!o) return FO_OOM;
     o->desc = *desc;
 
-    if (!com_acquire(o)) { free(o); return FO_DEVICE_ERROR; }
+    if (!com_acquire(o)) {
+        /* COM мертвий: прямий winmm без жодного COM */
+        fo_status st = wasapi_open_winmm_fallback(o, desc);
+        if (st == FO_OK) { *out = o; return FO_OK; }
+        free(o);
+        return FO_DEVICE_ERROR;
+    }
 
     IMMDeviceEnumerator *en = NULL;
     HRESULT hr = create_enumerator(o, &en);
     wasapi_debug("create_enumerator", hr);
-    if (FAILED(hr)) { com_release_once(o); free(o); return FO_DEVICE_ERROR; }
+    if (FAILED(hr)) {
+        /* Клас енумератора недоступний: legacy winmm працює без COM */
+        fo_status st = wasapi_open_winmm_fallback(o, desc);
+        com_release_once(o);
+        if (st == FO_OK) { *out = o; return FO_OK; }
+        free(o);
+        return FO_DEVICE_ERROR;
+    }
 
     fo_status result = FO_DEVICE_ERROR;
 
@@ -309,7 +369,10 @@ static fo_status wasapi_open(fo_output **out, const fo_output_desc *desc) {
 
     com_release((IUnknown *)en);
     if (result != FO_OK) {
+        /* жоден COM-пристрій не відкрився: останній шанс — waveOut */
+        fo_status st = wasapi_open_winmm_fallback(o, desc);
         com_release_once(o);
+        if (st == FO_OK) { *out = o; return FO_OK; }
         free(o);
         return FO_DEVICE_ERROR;
     }
@@ -364,8 +427,89 @@ static int render_thread_fn(void *arg) {
     return 0;
 }
 
+/* winmm-гілка: запис через хвилі WAVEHDR, цикл у тому самому render-потоці.
+   Буфери живуть у самому fo_output (не статики файлу), щоб повторний
+    start/stop і закриття були безпечні. */
+#define FO_WMM_BUFFERS 4
+#define FO_WMM_FRAMES 4096
+
+static fo_status wmm_alloc_buffers(fo_output *o) {
+    size_t es = (o->desc.format == FO_PCM_FLOAT) ? sizeof(float) : sizeof(int16_t);
+    size_t bytes = FO_WMM_FRAMES * o->desc.channels * es;
+    int i;
+    if (o->wmm_hdr) return FO_OK;
+    o->wmm_hdr = (WAVEHDR *)calloc(FO_WMM_BUFFERS, sizeof(WAVEHDR));
+    o->wmm_buf = (uint8_t **)calloc(FO_WMM_BUFFERS, sizeof(uint8_t *));
+    o->wmm_prepared = (int *)calloc(FO_WMM_BUFFERS, sizeof(int));
+    if (!o->wmm_hdr || !o->wmm_buf || !o->wmm_prepared) return FO_OOM;
+    for (i = 0; i < FO_WMM_BUFFERS; ++i) {
+        o->wmm_buf[i] = (uint8_t *)calloc(1, bytes);
+        if (!o->wmm_buf[i]) return FO_OOM;
+    }
+    return FO_OK;
+}
+
+static fo_status wmm_fill(fo_output *o, int idx) {
+    size_t es = (o->desc.format == FO_PCM_FLOAT) ? sizeof(float) : sizeof(int16_t);
+    size_t bytes = FO_WMM_FRAMES * o->desc.channels * es;
+    int64_t n = 0;
+    if (o->stop_req) return FO_DEVICE_ERROR;
+    if (o->supply) n = o->supply(o->supply_user, o->wmm_buf[idx], FO_WMM_FRAMES, o->desc.format);
+    if (n < FO_WMM_FRAMES) {
+        size_t got = (n > 0) ? (size_t)n : 0;
+        memset(o->wmm_buf[idx] + got * o->desc.channels * es, 0,
+               (size_t)(FO_WMM_FRAMES - (int)got) * o->desc.channels * es);
+    }
+    memset(&o->wmm_hdr[idx], 0, sizeof(WAVEHDR));
+    o->wmm_hdr[idx].lpData = (LPSTR)o->wmm_buf[idx];
+    o->wmm_hdr[idx].dwBufferLength = (DWORD)bytes;
+    {
+        MMRESULT mr = waveOutPrepareHeader(o->wmm_dev, &o->wmm_hdr[idx], sizeof(WAVEHDR));
+        if (mr != MMSYSERR_NOERROR) return FO_DEVICE_ERROR;
+    }
+    o->wmm_prepared[idx] = 1;
+    {
+        MMRESULT mr = waveOutWrite(o->wmm_dev, &o->wmm_hdr[idx], sizeof(WAVEHDR));
+        return (mr == MMSYSERR_NOERROR) ? FO_OK : FO_DEVICE_ERROR;
+    }
+}
+
+static int wmm_render_fn(void *arg) {
+    fo_output *o = (fo_output *)arg;
+    while (!o->stop_req) {
+        /* Подієво: чекаємо WOM_DONE драйвера (або 50 мс таймауту на випадок
+           драйвера без подій); потім перезбираємо всі готові буфери. */
+        if (wmm_done_event)
+            WaitForSingleObject(wmm_done_event, 50);
+        int i;
+        for (i = 0; i < FO_WMM_BUFFERS; ++i) {
+            if (o->wmm_prepared[i] && (o->wmm_hdr[i].dwFlags & WHDR_DONE)) {
+                MMRESULT umr = waveOutUnprepareHeader(o->wmm_dev, &o->wmm_hdr[i], sizeof(WAVEHDR));
+                if (umr == MMSYSERR_NOERROR) {
+                    o->wmm_prepared[i] = 0;
+                    if (!o->stop_req) (void)wmm_fill(o, i);
+                }
+            }
+        }
+        if (!wmm_done_event) fo_sleep_ms(2);
+    }
+    return 0;
+}
+
 static fo_status wasapi_start(fo_output *o) {
     if (!o) return FO_INVALID_ARG;
+    if (o->winmm_fallback) {
+        if (o->running) return FO_OK;
+        fo_status ast = wmm_alloc_buffers(o);
+        if (ast != FO_OK) return ast;
+        o->stop_req = 0;
+        int i;
+        for (i = 0; i < FO_WMM_BUFFERS; ++i) (void)wmm_fill(o, i);
+        fo_status st = fo_thread_start(&o->thread, wmm_render_fn, o, 0); /* 0: без AVRT */
+        if (st != FO_OK) return st;
+        o->running = 1;
+        return FO_OK;
+    }
     if (o->running) return FO_OK;
     HRESULT hr = o->client->lpVtbl->Start(o->client);
     if (FAILED(hr)) return FO_DEVICE_ERROR;
@@ -385,6 +529,7 @@ static fo_status wasapi_stop(fo_output *o) {
     if (o->event) SetEvent(o->event);
     fo_thread_join(&o->thread);
     o->running = 0;
+    if (o->winmm_fallback && o->wmm_dev) waveOutReset(o->wmm_dev);
     return FO_OK;
 }
 
@@ -392,6 +537,22 @@ static void wasapi_close(fo_output *o) {
     if (!o) return;
     if (o->running) {
         wasapi_stop(o);
+    }
+    if (o->winmm_fallback) {
+        if (o->wmm_dev) waveOutReset(o->wmm_dev);
+        int i;
+        for (i = 0; i < FO_WMM_BUFFERS; ++i) {
+            if (o->wmm_prepared && o->wmm_prepared[i] && o->wmm_dev)
+                waveOutUnprepareHeader(o->wmm_dev, &o->wmm_hdr[i], sizeof(WAVEHDR));
+            if (o->wmm_buf) free(o->wmm_buf[i]);
+        }
+        free(o->wmm_buf);
+        free(o->wmm_hdr);
+        free(o->wmm_prepared);
+        if (o->wmm_dev) { waveOutClose(o->wmm_dev); o->wmm_dev = NULL; }
+        free(o->mix_fmt);
+        free(o);
+        return;
     }
     if (o->render) com_release((IUnknown *)o->render);
     if (o->client) com_release((IUnknown *)o->client);
@@ -409,7 +570,15 @@ static int64_t wasapi_write(fo_output *o, const void *data, size_t frames) {
 }
 
 static uint64_t wasapi_queued(fo_output *o) {
-    if (!o || !o->client) return 0;
+    if (!o) return 0;
+    if (o->winmm_fallback) {
+        if (!o->wmm_dev) return 0;
+        MMTIME mt; memset(&mt, 0, sizeof(mt)); mt.wType = TIME_SAMPLES;
+        if (waveOutGetPosition(o->wmm_dev, &mt, sizeof(mt)) == MMSYSERR_NOERROR)
+            return mt.u.sample;
+        return 0;
+    }
+    if (!o->client) return 0;
     UINT32 pad = 0;
     if (SUCCEEDED(o->client->lpVtbl->GetCurrentPadding(o->client, &pad))) return pad;
     return 0;

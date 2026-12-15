@@ -6,6 +6,7 @@
  * Працюватиме на машинах із пристроєм виводу; на headless CI — ні.
  */
 #include "fast_opus.h"
+#include "../src/thread_compat.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -48,7 +49,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     fprintf(stderr, "playing... (Ctrl+C to stop)\n");
-    /* примітивний очікування кінця через pull-позицію */
+    /* Очікування кінця через позицію; НЕ читаємо PCM звідси — кільце SPSC,
+       читач лише render-потік пристрою. */
     for (;;) {
         double pos = fo_get_position_seconds(eng);
         double dur = fo_get_duration_seconds(eng);
@@ -60,11 +62,7 @@ int main(int argc, char **argv) {
                 (unsigned long long)s.underrun_events);
         fflush(stderr);
         if (dur > 0 && pos >= dur) break;
-        /* sleep через busy-length: використовуємо fo_read_pcm як heartbeat */
-        {
-            int16_t tmp[480];
-            (void)fo_read_pcm(eng, tmp, 480);
-        }
+        fo_sleep_ms(50);
         if (fo_get_state(eng) == FO_STATE_ENDED) break;
     }
     fo_stop(eng);
