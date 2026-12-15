@@ -18,6 +18,8 @@ option(FASTOPUS_WASAPI_DEBUG "Діагностичний лог HRESULT WASAPI �
 option(FASTOPUS_EXAMPLES "Приклади play/opus2wav" ON)
 option(FASTOPUS_TESTS "Юніт-тести CTest" ON)
 option(FASTOPUS_STATIC_RUNTIME "Статичний CRT (MSVC /MT) для повної портативності" OFF)
+option(FASTOPUS_NATIVE "Оптимізувати під поточний CPU (-march=native / /arch:AVX2); артефакт непереносимий" OFF)
+option(FASTOPUS_LTO "Міжмодульна оптимізація (LTO) для opus+fastopus" ON)
 
 # ---------------------------------------------------------------- libopus ---
 # Вендорений libopus 1.5.2 збираємо статично і вшиваємо в libfastopus:
@@ -33,6 +35,31 @@ set(OPUS_DRED                  OFF CACHE BOOL "" FORCE)
 set(OPUS_OSCE                  OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/opus opus-build)
 # libopus сам створює ціль `opus` і alias `Opus::opus` — повторно не створюємо.
+
+# ------------------------------------------------------- оптимізація opus ---
+# Сорци libopus НЕ патчимо (ризик коректності/сумісності вищий за виграш);
+# швидкість дають прапорці компілятора цілі `opus`. Release-конфіг MSVC і
+# так /O2, але форс на ціль гарантує оптимізацію й у Debug-збірках тестів
+# для бенчмарків, а POSIX-цілі без -O3 лишаються на дефолті CMake.
+if(MSVC)
+  target_compile_options(opus PRIVATE /O2)
+  if(FASTOPUS_NATIVE)
+    target_compile_options(opus PRIVATE /arch:AVX2)
+  endif()
+else()
+  target_compile_options(opus PRIVATE -O3)
+  if(FASTOPUS_NATIVE AND NOT EMSCRIPTEN AND NOT ANDROID)
+    target_compile_options(opus PRIVATE -march=native)
+  endif()
+  if(FASTOPUS_LTO)
+    target_compile_options(opus PRIVATE -flto)
+    target_link_options(opus PRIVATE -flto)
+  endif()
+endif()
+if(MSVC AND FASTOPUS_LTO)
+  target_compile_options(opus PRIVATE /GL)
+  target_link_options(opus PRIVATE /LTCG)
+endif()
 
 # --------------------------------------------------------------- fastopus ---
 if(FASTOPUS_SHARED)
@@ -88,7 +115,11 @@ target_link_libraries(fastopus PUBLIC Opus::opus)
 
 # Попередження як помилки: чиста дисципліна C11 без прихованих баґів.
 if(MSVC)
-  target_compile_options(fastopus PRIVATE /W4 /WX /permissive-)
+  target_compile_options(fastopus PRIVATE /O2 /W4 /WX /permissive-)
+  if(FASTOPUS_LTO)
+    target_compile_options(fastopus PRIVATE /GL)
+    target_link_options(fastopus PRIVATE /LTCG)
+  endif()
   if(FASTOPUS_STATIC_RUNTIME)
     set_property(TARGET fastopus PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
   endif()
