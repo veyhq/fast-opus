@@ -83,6 +83,8 @@ typedef struct fo_engine {
     /* метадані OpusTags (парсяться pull-шляхом при першому пакеті) */
     fo_tags      tags;
     int          tags_ready;
+    char        *lyrics_xml;     /* сирий TTML із custom LYRICS (якщо був) */
+    size_t       lyrics_xml_len;
 
     /* плеєр */
     fo_output   *output;

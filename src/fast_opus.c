@@ -512,6 +512,126 @@ fo_status fo_get_tags(void *engine_handle, fo_tags *out) {
     return FO_OK;
 }
 
+fo_status fo_get_lyrics(void *engine_handle, fo_lyrics *out) {
+    fo_engine *e = cast(engine_handle);
+    fo_status st;
+    if (!e || !out) return FO_INVALID_ARG;
+    if (!e->lyrics_xml || e->lyrics_xml_len == 0) return FO_NOT_OPEN;
+    st = fo_ttml_parse(e->lyrics_xml, out);
+    return st;
+}
+
+fo_status fo_lyrics_read_file(const char *opus_path, fo_lyrics *out) {
+    fo_tags t;
+    fo_status st;
+    uint32_t i;
+    if (!opus_path || !out) return FO_INVALID_ARG;
+    st = fo_tags_read_file(opus_path, &t);
+    if (st != FO_OK) return st;
+    for (i = 0; i < t.custom_count; ++i) {
+        if (strcmp(t.custom[i].key, "LYRICS") == 0 ||
+            strcmp(t.custom[i].key, "TTML") == 0) {
+            if (!t.custom[i].value[0]) return FO_NOT_OPEN;
+            return fo_ttml_parse(t.custom[i].value, out);
+        }
+    }
+    return FO_NOT_OPEN;
+}
+
+fo_status fo_lyrics_write_file(const char *opus_path, const fo_lyrics *in) {
+    char *xml = NULL;
+    fo_tags t;
+    fo_status st;
+    uint8_t *pkt = NULL;
+    size_t pkt_len = 0;
+    if (!opus_path || !in) return FO_INVALID_ARG;
+    /* Файл має існувати: не створюємо новий .opus із нічого */
+    {
+        FILE *probe = NULL;
+#ifdef _MSC_VER
+        if (fopen_s(&probe, opus_path, "rb") != 0) return FO_NOT_OPEN;
+#else
+        probe = fopen(opus_path, "rb");
+        if (!probe) return FO_NOT_OPEN;
+#endif
+        fclose(probe);
+    }
+    st = fo_ttml_build(in, &xml, NULL);
+    if (st != FO_OK) return st;
+    /* Основа — поточні теги файлу; LYRICS пишемо повним пакетом напряму
+       (TTML зазвичай довший за value[256] у fo_tags.custom). */
+    memset(&t, 0, sizeof(t));
+    if (fo_tags_read_file(opus_path, &t) != FO_OK) memset(&t, 0, sizeof(t));
+    {
+        /* Пакет вручну: vendor + відомі/custom (без старого LYRICS) + LYRICS=<xml> */
+        size_t cap = 64 * 1024, used = 0;
+        uint8_t *p = (uint8_t *)malloc(cap);
+        uint32_t vendor_len, ncomments = 0, i, w = 0;
+        const char *vendor = t.vendor[0] ? t.vendor : "fast-opus";
+        if (!p) { free(xml); return FO_OOM; }
+        memcpy(p + used, "OpusTags", 8); used += 8;
+        vendor_len = (uint32_t)strlen(vendor);
+        p[used++] = (uint8_t)vendor_len; p[used++] = (uint8_t)(vendor_len >> 8);
+        p[used++] = (uint8_t)(vendor_len >> 16); p[used++] = (uint8_t)(vendor_len >> 24);
+        memcpy(p + used, vendor, vendor_len); used += vendor_len;
+        size_t count_pos = used; used += 4; /* placeholder */
+        /* відомі поля */
+        {
+            const char *keys[4] = { "TITLE", "ARTIST", "ALBUM", "DATE" };
+            const char *vals[4] = { t.title, t.artist, t.album, t.date };
+            int k;
+            for (k = 0; k < 4; ++k) {
+                if (!vals[k][0]) continue;
+                uint32_t cl = (uint32_t)(strlen(keys[k]) + 1 + strlen(vals[k]));
+                if (used + 4 + cl > cap) { free(p); free(xml); return FO_OOM; }
+                p[used++] = (uint8_t)cl; p[used++] = (uint8_t)(cl >> 8);
+                p[used++] = (uint8_t)(cl >> 16); p[used++] = (uint8_t)(cl >> 24);
+                memcpy(p + used, keys[k], strlen(keys[k])); used += strlen(keys[k]);
+                p[used++] = '=';
+                memcpy(p + used, vals[k], strlen(vals[k])); used += strlen(vals[k]);
+                ncomments++;
+            }
+        }
+        for (i = 0; i < t.custom_count; ++i) {
+            if (strcmp(t.custom[i].key, "LYRICS") == 0 ||
+                strcmp(t.custom[i].key, "TTML") == 0) continue;
+            {
+                uint32_t cl = (uint32_t)(strlen(t.custom[i].key) + 1 + strlen(t.custom[i].value));
+                if (used + 4 + cl > cap) { free(p); free(xml); return FO_OOM; }
+                p[used++] = (uint8_t)cl; p[used++] = (uint8_t)(cl >> 8);
+                p[used++] = (uint8_t)(cl >> 16); p[used++] = (uint8_t)(cl >> 24);
+                memcpy(p + used, t.custom[i].key, strlen(t.custom[i].key));
+                used += strlen(t.custom[i].key);
+                p[used++] = '=';
+                memcpy(p + used, t.custom[i].value, strlen(t.custom[i].value));
+                used += strlen(t.custom[i].value);
+                ncomments++;
+            }
+            (void)w;
+        }
+        {
+            size_t vl = strlen(xml);
+            uint32_t cl = (uint32_t)(6 + 1 + vl);
+            if (used + 4 + cl > cap) { free(p); free(xml); return FO_OOM; }
+            p[used++] = (uint8_t)cl; p[used++] = (uint8_t)(cl >> 8);
+            p[used++] = (uint8_t)(cl >> 16); p[used++] = (uint8_t)(cl >> 24);
+            memcpy(p + used, "LYRICS", 6); used += 6;
+            p[used++] = '=';
+            memcpy(p + used, xml, vl); used += vl;
+            ncomments++;
+        }
+        p[count_pos++] = (uint8_t)ncomments;
+        p[count_pos++] = (uint8_t)(ncomments >> 8);
+        p[count_pos++] = (uint8_t)(ncomments >> 16);
+        p[count_pos] = (uint8_t)(ncomments >> 24);
+        pkt = p; pkt_len = used;
+    }
+    free(xml);
+    st = fo_tags_write_packet_file(opus_path, pkt, pkt_len);
+    free(pkt);
+    return st;
+}
+
 fo_platform_kind fo_platform(void) {
     switch (fo_output_platform_kind()) {
         case FO_KIND_WASAPI:    return FO_PLATFORM_WASAPI;

@@ -133,6 +133,7 @@ void fo_engine_destroy(fo_engine *e) {
     if (e->resampler_ready) fo_resampler_deinit(&e->resampler);
     fo_demux_free(&e->demux);
     if (e->io.buf) { e_free(e, e->io.buf); e->io.buf = NULL; e->io.buf_cap = 0; }
+    e_free(e, e->lyrics_xml); e->lyrics_xml = NULL; e->lyrics_xml_len = 0;
     e_free(e, e->next_path);
     e_free(e, e->file_buf);
     e_free(e, e->ring_work);
@@ -400,8 +401,28 @@ int64_t fo_engine_pull_one_packet(fo_engine *e) {
     }
     if (plen >= 8 && memcmp(pkt, "OpusTags", 8) == 0) {
         if (!e->tags_ready &&
-            fo_opus_tags_parse(pkt, (size_t)plen, &e->tags) == FO_OK)
+            fo_opus_tags_parse(pkt, (size_t)plen, &e->tags) == FO_OK) {
             e->tags_ready = 1;
+            /* Зберегти сирий TTML із LYRICS для fo_get_lyrics */
+            {
+                uint32_t ci;
+                for (ci = 0; ci < e->tags.custom_count; ++ci) {
+                    if ((strcmp(e->tags.custom[ci].key, "LYRICS") == 0 ||
+                         strcmp(e->tags.custom[ci].key, "TTML") == 0) &&
+                        e->tags.custom[ci].value[0]) {
+                        size_t vl = strlen(e->tags.custom[ci].value);
+                        char *cp = (char *)e_alloc(e, vl + 1);
+                        if (cp) {
+                            memcpy(cp, e->tags.custom[ci].value, vl + 1);
+                            e_free(e, e->lyrics_xml);
+                            e->lyrics_xml = cp;
+                            e->lyrics_xml_len = vl;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
         return 1;
     }
     if (plen >= 8 && memcmp(pkt, "OpusHead", 8) == 0) return 1;
