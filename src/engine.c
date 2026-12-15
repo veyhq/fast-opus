@@ -387,22 +387,42 @@ int64_t fo_engine_supply(void *user, void *dst, size_t frames, fo_pcm_format fmt
     if (!e || !dst) return FO_INVALID_ARG;
     (void)fmt; /* dst у форматі кільця (cfg.format) — пристрій просить налаштоване */
 
-    /* Якщо фоновий потік не ввімкнено — підтягуємо пакети ліниво тут.
-       М'ютекс на час pull потрібен, щоб seek (який теж під м'ютексом)
-       не міняв demux/ring під час декодування. */
+    /* Лінивий pull без decode-потоку: декодуємо в кільце саме стільки,
+       скільки треба цьому буферові (інакше кожен буфер трохи добивався
+       тишею, позиція росла швидше за wall-clock, а звук рвався).
+       М'ютекс на час pull: seek під тим самим м'ютексом міняє demux/ring. */
+    uint64_t got = 0;
     if ((e->cfg.flags & FO_FLAG_DECODE_THREAD) == 0 && !FO_ATOMIC_LOAD_INT(&e->eof) && e->opened) {
         int guard = 0;
         fo_mutex_lock(&e->mutex);
-        while (fo_ring_available_write(&e->ring) > 0 && guard++ < 64) {
+        size_t es = (e->cfg.format == FO_PCM_FLOAT) ? sizeof(float) : sizeof(int16_t);
+        while (got < frames && guard++ < 512) {
+            uint64_t avail = fo_ring_available_read(&e->ring);
+            if (avail > 0) {
+                size_t want = frames - (size_t)got;
+                if (avail < want) want = (size_t)avail;
+                got += fo_ring_read(&e->ring, (uint8_t *)dst + (size_t)got * e->cfg.channels * es, want);
+                if (got >= frames) break;
+                continue; /* кільце щойно спорожнілося — тягнемо наступний пакет нижче */
+            }
+            /* Кільце порожнє: тягнемо ще пакети, поки буфер не наповниться
+               або демюксер не скаже EOF. УВАГА: pull повертає FO_OK==0 при
+               успішному декодуванні й 0 також при EOF демюксера — EOF
+               розпізнаємо за атомним прапором e->eof, який виставляє
+               pull_one_packet саме на EOF, а не за r==0. */
             int64_t r = fo_engine_pull_one_packet(e);
-            if (r == 0) break;                 /* EOF */
-            if (r == FO_BAD_PACKET) continue;  /* битий пакет — наступний */
+            if (FO_ATOMIC_LOAD_INT(&e->eof)) break; /* EOF демюксера */
+            if (r == FO_BAD_PACKET) continue;
             if (r < 0) break;
         }
+        if (got < frames) {
+            size_t want = frames - (size_t)got;
+            got += fo_ring_read(&e->ring, (uint8_t *)dst + (size_t)got * e->cfg.channels * es, want);
+        }
         fo_mutex_unlock(&e->mutex);
+    } else {
+        got = fo_ring_read(&e->ring, dst, frames);
     }
-
-    uint64_t got = fo_ring_read(&e->ring, dst, frames);
     if (got < frames) {
         /* underflow: дозаповнити тишею (кільце вже віддав got фреймів) */
         FO_ATOMIC_FETCH_ADD_U64(&e->st_underrun, 1);

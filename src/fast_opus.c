@@ -135,7 +135,7 @@ int64_t fo_read_pcm(void *engine_handle, void *data, size_t max_frames) {
         fo_mutex_lock(&e->mutex);
         while (fo_ring_available_write(&e->ring) > 0 && guard++ < 64) {
             int64_t r = fo_engine_pull_one_packet(e);
-            if (r == 0) break;
+            if (FO_ATOMIC_LOAD_INT(&e->eof)) break; /* EOF демюксера (pull повертає FO_OK==0 і при успіху) */
             if (r == FO_BAD_PACKET) continue;
             if (r < 0) break;
         }
@@ -264,6 +264,19 @@ fo_status fo_play(void *engine_handle) {
     /* supply завжди float/int за конфігом; реєструємо колбек для бекенду */
     fo_output_set_supply(e->output,
                          (void *)&fo_engine_supply, e);
+
+    /* Передзаповнення кільця до старту пристрою: інакше перші буфери
+       грають тишу й одразу лічать underrun. Без decode-потоку supply
+       додатково тягне сам, але стартовий запас прибирає ривки. */
+    if (e->opened && !FO_ATOMIC_LOAD_INT(&e->eof)) {
+        int guard = 0;
+        while (fo_ring_available_write(&e->ring) > 0 && guard++ < 256) {
+            int64_t r = fo_engine_pull_one_packet(e);
+            if (FO_ATOMIC_LOAD_INT(&e->eof)) break; /* EOF демюксера */
+            if (r == FO_BAD_PACKET) continue;
+            if (r < 0) break;
+        }
+    }
 
     if ((e->cfg.flags & FO_FLAG_DECODE_THREAD) && !e->decode_thread_running) {
         FO_ATOMIC_STORE_INT(&e->stop_request, 0);
