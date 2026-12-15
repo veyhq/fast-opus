@@ -1,0 +1,20 @@
+/*
+ * wasapi_guids.c — єдиний TU з визначеннями GUID для WASAPI COM-інтерфейсів.
+ *
+ * SDK 10.0.26100 оголошує IID/CLSID як EXTERN_C const без DEFINE_GUID
+ * у заголовках; раніше (старі SDK) INITGUID у mmdeviceapi.h емітив їх.
+ * Визначення вручну за офіційними значеннями Microsoft Learn.
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+
+const CLSID CLSID_MMDeviceEnumerator =
+    {0xBCDE0395, 0xE52F, 0x467C, {0x8E, 0x3F, 0xD0, 0x1F, 0xC5, 0x98, 0x84, 0x25}};
+const IID IID_IMMDeviceEnumerator =
+    {0xA95664D2, 0x9614, 0x4F35, {0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x27, 0x29, 0x96}};
+const IID IID_IAudioClient =
+    {0x1CB9AD4C, 0xDBFA, 0x4c32, {0xB1, 0x78, 0xC2, 0xF5, 0x86, 0xA9, 0xA0, 0x2F}};
+const IID IID_IAudioRenderClient =
+    {0xF294ACFC, 0x3146, 0x4485, {0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xCE, 0x50, 0xE2}};

@@ -1,0 +1,119 @@
+cmake_minimum_required(VERSION 3.20)
+project(fast-opus VERSION 0.1.0 LANGUAGES C)
+
+# Чистий C11 скрізь: MSVC -> C11, GCC/Clang -> -std=c11. Без розширень мови,
+# щоб одна кодова база компілювалася на Windows/Linux/macOS без правок.
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+# MSVC: /std:c11 без /Zc:__STDC__ лишає __STDC_NO_ATOMICS__ (жорстка помилка
+# vcruntime_c11_stdatomic.h). Глобально і ДО add_library, інакше прапори
+# не застосовуються до цілей нижче.
+if(MSVC)
+  add_compile_options(/std:c11 /Zc:__STDC__)
+endif()
+
+option(FASTOPUS_SHARED "Будувати спільну бібліотеку (.dll/.so/.dylib) замість статичної" OFF)
+option(FASTOPUS_EXAMPLES "Приклади play/opus2wav" ON)
+option(FASTOPUS_TESTS "Юніт-тести CTest" ON)
+option(FASTOPUS_STATIC_RUNTIME "Статичний CRT (MSVC /MT) для повної портативності" OFF)
+
+# ---------------------------------------------------------------- libopus ---
+# Вендорений libopus 1.5.2 збираємо статично і вшиваємо в libfastopus:
+# користувач бібліотеки нічого не встановлює, на кожній ОС — один артефакт.
+set(OPUS_BUILD_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
+set(OPUS_BUILD_PROGRAMS        OFF CACHE BOOL "" FORCE)
+set(OPUS_BUILD_TESTING         OFF CACHE BOOL "" FORCE)
+set(OPUS_CUSTOM_MODES          OFF CACHE BOOL "" FORCE)
+set(OPUS_FIXED_POINT           OFF CACHE BOOL "" FORCE)
+set(OPUS_ENABLE_FLOAT_API      ON  CACHE BOOL "" FORCE)
+set(OPUS_FLOAT_APPROX          OFF CACHE BOOL "" FORCE)
+set(OPUS_DRED                  OFF CACHE BOOL "" FORCE)
+set(OPUS_OSCE                  OFF CACHE BOOL "" FORCE)
+add_subdirectory(third_party/opus opus-build)
+# libopus сам створює ціль `opus` і alias `Opus::opus` — повторно не створюємо.
+
+# --------------------------------------------------------------- fastopus ---
+if(FASTOPUS_SHARED)
+  set(_ftype SHARED)
+else()
+  set(_ftype STATIC)
+endif()
+add_library(fastopus ${_ftype}
+  src/fast_opus.c
+  src/decoder.c
+  src/ogg_demux.c
+  src/ring_buffer.c
+  src/resampler.c
+  src/engine.c
+  src/thread_compat.c
+)
+
+# Платформний аудіовивід: один бекенд на ОС за макросом платформи.
+if(WIN32)
+  target_sources(fastopus PRIVATE src/output/output_wasapi.c src/output/wasapi_guids.c)
+  target_link_libraries(fastopus PRIVATE ole32 avrt)
+elseif(APPLE)
+  target_sources(fastopus PRIVATE src/output/output_coreaudio.c)
+  target_link_libraries(fastopus PRIVATE
+    "-framework CoreAudio" "-framework AudioToolbox" "-framework CoreFoundation")
+else()
+  target_sources(fastopus PRIVATE src/output/output_alsa.c)
+  target_link_libraries(fastopus PRIVATE asound)
+endif()
+
+target_include_directories(fastopus PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_link_libraries(fastopus PUBLIC Opus::opus)
+
+# Попередження як помилки: чиста дисципліна C11 без прихованих баґів.
+if(MSVC)
+  target_compile_options(fastopus PRIVATE /W4 /WX /permissive-)
+  if(FASTOPUS_STATIC_RUNTIME)
+    set_property(TARGET fastopus PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+  endif()
+  # dllexport/dllimport для shared на Windows.
+  if(FASTOPUS_SHARED)
+    target_compile_definitions(fastopus PRIVATE FO_EXPORTS)
+  endif()
+else()
+  target_compile_options(fastopus PRIVATE -Wall -Wextra -Werror -Wpedantic)
+  if(CMAKE_BUILD_TYPE STREQUAL "Release")
+    target_compile_options(fastopus PRIVATE -O3)
+  endif()
+endif()
+
+set_target_properties(fastopus PROPERTIES
+  OUTPUT_NAME fastopus
+  POSITION_INDEPENDENT_CODE ON
+  C_STANDARD 11)
+# libopus всередині статичної fastopus не повинен витікати як окремий артефакт
+# під час встановлення: встановлюємо лише fastopus.
+install(TARGETS fastopus
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION bin
+  INCLUDES DESTINATION include)
+
+install(FILES include/fast_opus.h DESTINATION include)
+# Без install(EXPORT): статична fastopus лінкує вшитий `opus`, і експорт
+# ламається на opus-цілі, якої немає в наборі. Споживачі вбудовують via add_subdirectory.
+
+# ------------------------------------------------------------------ tests ---
+if(FASTOPUS_TESTS)
+  enable_testing()
+  foreach(t test_ogg test_decoder test_ring test_resampler test_engine)
+    add_executable(${t} tests/${t}.c)
+    target_link_libraries(${t} PRIVATE fastopus)
+    add_test(NAME ${t} COMMAND ${t})
+  endforeach()
+endif()
+
+# --------------------------------------------------------------- examples ---
+if(FASTOPUS_EXAMPLES)
+  foreach(ex play opus2wav)
+    add_executable(${ex} examples/${ex}.c)
+    target_link_libraries(${ex} PRIVATE fastopus)
+  endforeach()
+endif()

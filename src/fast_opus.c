@@ -1,0 +1,308 @@
+/*
+ * fast_opus.c — реалізація публічного C ABI (див. include/fast_opus.h).
+ *
+ * Усі публічні функції валідують вказівники, повертають коди помилок
+ * і ніколи не падають. Контрольні операції плеєра серіалізуються м'ютексом;
+ * гарячий шлях (supply/read) працює без нього на атоміках.
+ */
+#include "fast_opus.h"
+#include "engine.h"
+#include "output/output.h"
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+
+static fo_engine *cast(void *h) { return (fo_engine *)h; }
+
+/* ------------------------------------------------------------- lifetime */
+/*
+ * Створення движка: `fo_create(&eng, &cfg)` ... `fo_destroy(eng)`.
+ */
+FO_API fo_status fo_create(void **handle_out, const fo_config *cfg_in) {
+    if (!handle_out) return FO_INVALID_ARG;
+    fo_engine *e = NULL;
+    fo_status st = fo_engine_create(&e, cfg_in);
+    if (st != FO_OK) return st;
+    *handle_out = e;
+    return FO_OK;
+}
+
+FO_API void fo_destroy(void *engine_handle) {
+    fo_engine_destroy(cast(engine_handle));
+}
+
+/* ----------------------------------------------------- low-level push/pull */
+fo_status fo_push_opus_packet(void *engine_handle,
+                              const uint8_t *data, size_t len) {
+    fo_engine *e = cast(engine_handle);
+    if (!e || !data || len == 0) return FO_INVALID_ARG;
+    extern int64_t fo_engine_push_packet_internal(fo_engine *e,
+                                                  const uint8_t *pkt, size_t len);
+    return (fo_status)fo_engine_push_packet_internal(e, data, len);
+}
+
+fo_status fo_decode_plc(void *engine_handle, uint32_t frame_size) {
+    fo_engine *e = cast(engine_handle);
+    if (!e) return FO_INVALID_ARG;
+    if (!e->decoder_ready) return FO_NOT_OPEN;
+    fo_pcm_format dec_fmt = (e->cfg.target_sample_rate == 48000 && e->cfg.format == FO_PCM_S16)
+                            ? FO_PCM_S16 : FO_PCM_FLOAT;
+    void *dec_out = (dec_fmt == FO_PCM_FLOAT) ? (void *)e->tmp_f32 : (void *)e->tmp_s16;
+    int64_t n = fo_decoder_plc(&e->decoder, dec_out, frame_size, dec_fmt);
+    if (n < 0) return (fo_status)n;
+    FO_ATOMIC_FETCH_ADD_U64(&e->st_plc, (uint64_t)n);
+    if (e->cfg.target_sample_rate != 48000) {
+        int64_t produced = fo_resampler_process(
+            &e->resampler, dec_out, (size_t)n, dec_fmt,
+            e->resample_out, e->resample_out_cap_frames, e->cfg.format);
+        if (produced < 0) return (fo_status)produced;
+        uint64_t w = fo_ring_write(&e->ring, e->resample_out, (uint64_t)produced);
+        (void)w;
+    } else {
+        uint64_t w = fo_ring_write(&e->ring, dec_out, (uint64_t)n);
+        (void)w;
+    }
+    return FO_OK;
+}
+
+int64_t fo_read_pcm(void *engine_handle, void *data, size_t max_frames) {
+    fo_engine *e = cast(engine_handle);
+    if (!e) return FO_INVALID_ARG;
+    if ((e->cfg.flags & FO_FLAG_DECODE_THREAD) == 0 && !FO_ATOMIC_LOAD_INT(&e->eof) && e->opened) {
+        int guard = 0;
+        while (fo_ring_available_write(&e->ring) > 0 && guard++ < 64) {
+            int64_t r = fo_engine_pull_one_packet(e);
+            if (r == 0) break;
+            if (r == FO_BAD_PACKET) continue;
+            if (r < 0) break;
+        }
+    }
+    if (!data) return (int64_t)fo_ring_available_read(&e->ring);
+    uint64_t got = fo_ring_read(&e->ring, data, max_frames);
+    if (got == 0) return FO_UNDERFLOW;
+    FO_ATOMIC_FETCH_ADD_U64(&e->st_frames_out, got);
+    FO_ATOMIC_FETCH_ADD_U64(&e->total_played_frames, got);
+    return (int64_t)got;
+}
+
+fo_status fo_get_stats(void *engine_handle, fo_stats *out) {
+    fo_engine *e = cast(engine_handle);
+    if (!e || !out) return FO_INVALID_ARG;
+    memset(out, 0, sizeof(*out));
+    out->packets_decoded = FO_ATOMIC_LOAD_U64(&e->st_decoded);
+    out->packets_dropped = FO_ATOMIC_LOAD_U64(&e->st_dropped);
+    out->plc_frames = FO_ATOMIC_LOAD_U64(&e->st_plc);
+    out->underrun_events = FO_ATOMIC_LOAD_U64(&e->st_underrun);
+    out->frames_output = FO_ATOMIC_LOAD_U64(&e->st_frames_out);
+    out->samples_dropped = FO_ATOMIC_LOAD_U64(&e->st_samples_dropped);
+    return FO_OK;
+}
+
+double fo_get_position_seconds(void *engine_handle) {
+    fo_engine *e = cast(engine_handle);
+    if (!e) return -1.0;
+    uint64_t played = FO_ATOMIC_LOAD_U64(&e->total_played_frames);
+    uint32_t rate = e->cfg.target_sample_rate ? e->cfg.target_sample_rate : 48000;
+    return (double)played / (double)rate;
+}
+
+double fo_get_duration_seconds(void *engine_handle) {
+    fo_engine *e = cast(engine_handle);
+    if (!e) return -1.0;
+    if (e->duration_seconds >= 0) return e->duration_seconds;
+    /* запасний шлях: декодовані кадри як нижня оцінка */
+    uint64_t dec = FO_ATOMIC_LOAD_U64(&e->total_decoded_frames);
+    if (dec == 0) return -1.0;
+    return (double)dec / 48000.0;
+}
+
+/* ------------------------------------------------------------- opening */
+fo_status fo_open_file(void *engine_handle, const char *path) {
+    fo_engine *e = cast(engine_handle);
+    if (!e || !path) return FO_INVALID_ARG;
+    FILE *f = fopen(path, "rb");
+    if (!f) return FO_NOT_OPEN;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return FO_NOT_OPEN; }
+    long sz = ftell(f);
+    if (sz < 0) { fclose(f); return FO_NOT_OPEN; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return FO_NOT_OPEN; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz > 0 ? (size_t)sz : 1);
+    if (!buf) { fclose(f); return FO_OOM; }
+    if (sz > 0 && fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf); fclose(f); return FO_NOT_OPEN;
+    }
+    fclose(f);
+    e->file_buf = buf;
+    e->file_size = (size_t)sz;
+    return fo_engine_open_memory(e, buf, (size_t)sz);
+}
+
+fo_status fo_open_memory(void *engine_handle,
+                         const uint8_t *data, size_t len) {
+    fo_engine *e = cast(engine_handle);
+    if (!e || !data) return FO_INVALID_ARG;
+    return fo_engine_open_memory(e, data, len);
+}
+
+fo_status fo_open_source(void *engine_handle, const fo_source *src) {
+    fo_engine *e = cast(engine_handle);
+    if (!e || !src) return FO_INVALID_ARG;
+    return fo_engine_open_source(e, src);
+}
+
+fo_status fo_close_source(void *engine_handle) {
+    fo_engine *e = cast(engine_handle);
+    if (!e) return FO_INVALID_ARG;
+    if (e->io.use_src && e->io.src.close) {
+        e->io.src.close(e->io.src.user);
+        memset(&e->io, 0, sizeof(e->io));
+    }
+    if (e->file_buf) { free(e->file_buf); e->file_buf = NULL; }
+    e->opened = 0;
+    return FO_OK;
+}
+
+/* ------------------------------------------------------------- transport */
+static fo_status ensure_output(fo_engine *e) {
+    if (e->output) return FO_OK;
+    const fo_output_vtable *vt = fo_output_platform();
+    if (!vt || !vt->open) return FO_UNSUPPORTED;
+    fo_output_desc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.channels = e->cfg.channels;
+    desc.sample_rate = e->cfg.target_sample_rate;
+    desc.format = e->cfg.format;
+    desc.latency_frames = 0;
+    desc.flags = e->cfg.flags & FO_FLAG_EXCLUSIVE;
+    fo_status st = vt->open(&e->output, &desc);
+    return st;
+}
+
+fo_status fo_play(void *engine_handle) {
+    fo_engine *e = cast(engine_handle);
+    if (!e) return FO_INVALID_ARG;
+    fo_mutex_lock(&e->mutex);
+    fo_status st = ensure_output(e);
+    if (st != FO_OK) { fo_mutex_unlock(&e->mutex); return st; }
+
+    const fo_output_vtable *vt = fo_output_platform();
+    /* supply завжди float/int за конфігом; реєструємо колбек для бекенду */
+    fo_output_set_supply(e->output,
+                         (void *)&fo_engine_supply, e);
+
+    if ((e->cfg.flags & FO_FLAG_DECODE_THREAD) && !e->decode_thread_running) {
+        FO_ATOMIC_STORE_INT(&e->stop_request, 0);
+        st = fo_thread_start(&e->decode_thread, fo_engine_decode_thread_fn, e, 0);
+        if (st != FO_OK) { fo_mutex_unlock(&e->mutex); return st; }
+        e->decode_thread_running = 1;
+    }
+    st = vt->start(e->output);
+    if (st != FO_OK) { fo_mutex_unlock(&e->mutex); return st; }
+    fo_engine_set_state(e, FO_STATE_PLAYING);
+    fo_mutex_unlock(&e->mutex);
+    return FO_OK;
+}
+
+fo_status fo_pause(void *engine_handle) {
+    fo_engine *e = cast(engine_handle);
+    if (!e) return FO_INVALID_ARG;
+    fo_engine_set_state(e, FO_STATE_PAUSED);
+    return FO_OK;
+}
+
+fo_status fo_resume(void *engine_handle) {
+    fo_engine *e = cast(engine_handle);
+    if (!e) return FO_INVALID_ARG;
+    fo_engine_set_state(e, FO_STATE_PLAYING);
+    return FO_OK;
+}
+
+fo_status fo_stop(void *engine_handle) {
+    fo_engine *e = cast(engine_handle);
+    if (!e) return FO_INVALID_ARG;
+    fo_mutex_lock(&e->mutex);
+    const fo_output_vtable *vt = fo_output_platform();
+    if (e->output && vt && vt->stop) vt->stop(e->output);
+    if (e->decode_thread_running) {
+        FO_ATOMIC_STORE_INT(&e->stop_request, 1);
+        fo_thread_join(&e->decode_thread);
+        e->decode_thread_running = 0;
+    }
+    fo_engine_set_state(e, FO_STATE_STOPPED);
+    fo_mutex_unlock(&e->mutex);
+    return FO_OK;
+}
+
+fo_status fo_seek_seconds(void *engine_handle, double seconds) {
+    fo_engine *e = cast(engine_handle);
+    if (!e || seconds < 0) return FO_INVALID_ARG;
+    if (!e->opened) return FO_NOT_OPEN;
+    if (e->io.use_src && !e->io.src.seek) return FO_UNSUPPORTED;
+    fo_mutex_lock(&e->mutex);
+
+    /* Чесний seek: скан сторінок шукає першу з granule >= target і дає
+       її байт-позицію; демексер рестартує звідти, перші пакети до цілі
+       додатково відкидаються pull-циклом у supply/read до потрібного часу.
+       Скидаємо декодер/ресемплер/кільце, бо стан міжпозиційний недостовірний. */
+    int64_t bytepos = -1;
+    double dur = fo_demux_scan_duration(&e->io, &bytepos, seconds);
+    (void)dur;
+    if (bytepos < 0) {
+        /* ціль за межами або скан не знайшов — кінець джерела */
+        bytepos = e->io.use_src ? (int64_t)e->io.pos : (int64_t)e->io.size;
+    }
+    if (e->decoder_ready) fo_decoder_reset(&e->decoder);
+    if (e->resampler_ready) fo_resampler_reset(&e->resampler);
+    fo_ring_clear(&e->ring);
+    fo_demux_init(&e->demux);
+
+    if (e->io.use_src) {
+        e->io.src.seek(e->io.src.user, bytepos, 0);
+        e->io.pos = (size_t)bytepos;
+    } else {
+        e->io.pos = (size_t)bytepos;
+    }
+    FO_ATOMIC_STORE_INT(&e->eof, 0);
+    FO_ATOMIC_STORE_U64(&e->total_decoded_frames, 0);
+    /* played_frames виставляємо в цільові (на цільовій частоті) */
+    {
+        uint64_t target_frames = (uint64_t)(seconds * (double)(e->cfg.target_sample_rate
+                                                              ? e->cfg.target_sample_rate : 48000));
+        FO_ATOMIC_STORE_U64(&e->total_played_frames, target_frames);
+    }
+    fo_engine_set_state(e, FO_STATE_SEEKING);
+    fo_mutex_unlock(&e->mutex);
+    return FO_OK;
+}
+
+fo_player_state fo_get_state(void *engine_handle) {
+    fo_engine *e = cast(engine_handle);
+    if (!e) return FO_STATE_STOPPED;
+    return (fo_player_state)FO_ATOMIC_LOAD_INT(&e->state);
+}
+
+fo_status fo_set_volume(void *engine_handle, float volume) {
+    fo_engine *e = cast(engine_handle);
+    if (!e || volume < 0.0f || volume > 1.0f) return FO_INVALID_ARG;
+    FO_ATOMIC_STORE_INT(&e->volume_q15, (int)(volume * 32768.0f));
+    return FO_OK;
+}
+
+float fo_get_volume(void *engine_handle) {
+    fo_engine *e = cast(engine_handle);
+    if (!e) return 0.0f;
+    return (float)FO_ATOMIC_LOAD_INT(&e->volume_q15) / 32768.0f;
+}
+
+fo_status fo_set_event_callback(void *engine_handle,
+                                fo_event_fn fn, void *user) {
+    fo_engine *e = cast(engine_handle);
+    if (!e) return FO_INVALID_ARG;
+    e->event_fn = fn;
+    e->event_user = user;
+    return FO_OK;
+}
+
+uint32_t fo_version(void) {
+    return (FO_VERSION_MAJOR << 16) | (FO_VERSION_MINOR << 8) | FO_VERSION_PATCH;
+}

@@ -1,0 +1,312 @@
+/*
+ * ogg_demux.c — див. ogg_demux.h.
+ *
+ * Формат сторінки Ogg:
+ *   0..3   "OggS"
+ *   4      версія (0)
+ *   5      тип: 0x01 continuation, 0x02 BOS, 0x04 EOS
+ *   6..13  granule position (LE qword)
+ *   14..17 serial (LE dword)
+ *   18..21 sequence (LE dword)
+ *   22..25 CRC-32 (Ogg, поліном 0x04c11db7, ініт 0) по всій сторінці з нулями у 22..25
+ *   26     кількість сегментів n
+ *   27..   таблиця довжин сегментів (байтів), потім тіло
+ */
+#include "ogg_demux.h"
+#include <string.h>
+#include <stdlib.h>
+
+static void *a_alloc(const fo_allocator *a, size_t n) {
+    if (a && a->alloc) return a->alloc(n, a->user);
+    return malloc(n);
+}
+static void a_free(const fo_allocator *a, void *p) {
+    if (!p) return;
+    if (a && a->free) a->free(p, a->user);
+    else free(p);
+}
+
+/* CRC-32 за Ogg: поліном 0x04c11db7, без відображення, ініт/фінал 0. */
+static uint32_t ogg_crc_update(uint32_t crc, const uint8_t *data, size_t len) {
+    static const uint32_t poly = 0x04c11db7u;
+    size_t i;
+    for (i = 0; i < len; ++i) {
+        crc ^= ((uint32_t)data[i]) << 24;
+        int j;
+        for (j = 0; j < 8; ++j)
+            crc = (crc & 0x80000000u) ? ((crc << 1) ^ poly) : (crc << 1);
+    }
+    return crc;
+}
+
+static uint32_t rd32le(const uint8_t *p) {
+    return ((uint32_t)p[0]) | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t rd64le(const uint8_t *p) {
+    return ((uint64_t)rd32le(p)) | ((uint64_t)rd32le(p + 4) << 32);
+}
+
+/* ------------------------------------------------------------------ io */
+static int io_read(fo_bytes_io *io, uint8_t *dst, size_t len) {
+    if (io->use_src) {
+        size_t got = 0;
+        while (got < len) {
+            int64_t n = io->src.read(io->src.user, dst + got, len - got);
+            if (n <= 0) break;
+            got += (size_t)n;
+        }
+        io->pos += got;
+        return got == len;
+    }
+    if (io->pos + len > io->size) return 0;
+    memcpy(dst, io->data + io->pos, len);
+    io->pos += len;
+    return 1;
+}
+
+static int io_seek(fo_bytes_io *io, int64_t pos) {
+    if (io->use_src) {
+        if (!io->src.seek) return 0;
+        if (io->src.seek(io->src.user, pos, 0 /* SEEK_SET */) < 0) return 0;
+        io->pos = (size_t)pos;
+        return 1;
+    }
+    if (pos < 0 || (uint64_t)pos > io->size) return 0;
+    io->pos = (size_t)pos;
+    return 1;
+}
+
+static int find_capture(fo_bytes_io *io) {
+    /* KMP-автомат для сигнатури "OggS": читаємо по байту до повного збігу.
+       Позиція io після повернення 1 — одразу ПІСЛЯ сигнатури (4 байти);
+       викликач відкочує на 4 через io_seek назад, щоб перечитати заголовок.
+       Стартовий matched=0 і перший байт читається в циклі — без початкового
+       bulk-read, який ламав автоматику. */
+    static const char sig[4] = {'O', 'g', 'g', 'S'};
+    static const int lps[4] = {0, 0, 0, 0}; /* "OggS" не має самоперетину */
+    int matched = 0;
+    uint8_t c;
+    while (io_read(io, &c, 1)) {
+        while (matched > 0 && c != (uint8_t)sig[matched])
+            matched = lps[matched - 1];
+        if (c == (uint8_t)sig[matched]) {
+            ++matched;
+            if (matched == 4) return 1;
+        }
+    }
+    return 0;
+}
+
+/* -------------------------------------------------------------- demux */
+void fo_demux_init(fo_ogg_demux *d) {
+    memset(d, 0, sizeof(*d));
+    d->resync = 1;
+}
+
+void fo_demux_free(fo_ogg_demux *d, const fo_allocator *alloc) {
+    a_free(alloc, d->pkt);
+    d->pkt = NULL;
+    d->pkt_len = d->pkt_cap = 0;
+}
+
+fo_status fo_opus_head_parse(const uint8_t *pkt, size_t len, fo_opus_head_info *out) {
+    if (!pkt || !out || len < 19) return FO_BAD_PACKET;
+    if (memcmp(pkt, "OpusHead", 8) != 0) return FO_BAD_PACKET;
+    out->version = pkt[8];
+    out->channels = pkt[9];
+    out->pre_skip = (uint16_t)(pkt[10] | (pkt[11] << 8));
+    out->input_rate = rd32le(pkt + 12);
+    out->output_gain = (int16_t)(pkt[16] | (pkt[17] << 8));
+    out->channel_mapping = pkt[18];
+    if (out->version != 1) return FO_UNSUPPORTED;
+    if (out->channels != 1 && out->channels != 2) return FO_UNSUPPORTED;
+    return FO_OK;
+}
+
+static fo_status pkt_append(fo_ogg_demux *d, const uint8_t *data, size_t len,
+                            const fo_allocator *alloc) {
+    if (d->pkt_len + len > d->pkt_cap) {
+        size_t nc = d->pkt_cap ? d->pkt_cap * 2 : 4096;
+        while (nc < d->pkt_len + len) nc *= 2;
+        uint8_t *np = a_alloc(alloc, nc);
+        if (!np) return FO_OOM;
+        if (d->pkt) {
+            memcpy(np, d->pkt, d->pkt_len);
+            a_free(alloc, d->pkt);
+        }
+        d->pkt = np;
+        d->pkt_cap = nc;
+    }
+    memcpy(d->pkt + d->pkt_len, data, len);
+    d->pkt_len += len;
+    return FO_OK;
+}
+
+/*
+ * Ітеративний парсер сторінок: кожний виклик або видає пакет, або потребує
+ * ще сторінок (внутрішній цикл до наступного пакета чи EOF).
+ *
+ * Семантика granule: *out_granule = granule сторінки, на якій пакет
+ * завершився, ТІЛЬКИ якщо це останній пакет сторінки; інакше -1.
+ * Точний час пакета все одно рахує движок за decoded_frames.
+ */
+int64_t fo_demux_next_packet(fo_ogg_demux *d, fo_bytes_io *io,
+                             const uint8_t **out_packet,
+                             int64_t *out_granule)
+{
+    uint8_t hdr[27];
+    if (!d || !io || !out_packet) return FO_INVALID_ARG;
+    *out_packet = NULL;
+    if (out_granule) *out_granule = -1;
+
+    for (;;) {
+        if (d->resync) {
+            if (!find_capture(io)) return 0; /* EOF */
+            d->resync = 0;
+            d->started = 0;
+            /* find_capture лишає io одразу після "OggS" — відкат на 4
+               через io_seek (працює і для callback-джерел із seek). */
+            if (!io_seek(io, (int64_t)io->pos - 4)) return 0;
+        }
+
+        if (!io_read(io, hdr, 27)) return 0; /* EOF на пів-заголовку */
+        if (memcmp(hdr, "OggS", 4) != 0 || hdr[4] != 0) {
+            d->resync = 1;
+            if (!io_seek(io, (int64_t)io->pos - 27)) return 0;
+            continue;
+        }
+
+        uint8_t type = hdr[5];
+        int64_t page_granule = (int64_t)rd64le(hdr + 6);
+        uint32_t serial = rd32le(hdr + 14);
+        uint32_t seq = rd32le(hdr + 18);
+        uint32_t crc_stored = rd32le(hdr + 22);
+        int nseg = hdr[26];
+
+        uint8_t segtab[255];
+        if (nseg > 0 && !io_read(io, segtab, (size_t)nseg)) return 0;
+
+        size_t body_len = 0;
+        int i;
+        for (i = 0; i < nseg; ++i) body_len += segtab[i];
+
+        /* тимчасовий буфер тіла сторінки (перевикористовується) */
+        if (body_len > io->buf_cap) {
+            uint8_t *nb = (uint8_t *)realloc(io->buf, body_len);
+            if (!nb) return FO_OOM;
+            io->buf = nb;
+            io->buf_cap = body_len;
+        }
+        if (body_len > 0 && !io_read(io, io->buf, body_len)) return 0;
+
+        /* CRC-перевірка по всій сторінці (поле CRC вважається нульовим) */
+        {
+            uint8_t crc_hdr[27];
+            memcpy(crc_hdr, hdr, 27);
+            memset(crc_hdr + 22, 0, 4);
+            uint32_t crc = ogg_crc_update(0, crc_hdr, 27);
+            crc = ogg_crc_update(crc, segtab, (size_t)nseg);
+            crc = ogg_crc_update(crc, io->buf, body_len);
+            if (crc != crc_stored) {
+                d->resync = 1;
+                d->pkt_len = 0; /* частковий пакет цієї сторінки недостовірний */
+                continue;
+            }
+        }
+
+        /* Чужий серійник — ігноруємо сторінку цілком. */
+        if (d->started && serial != d->serial) continue;
+        /* Пропуск сторінки в послідовності: пакет, що збирався, втрачено. */
+        if (d->started && seq != d->seq && seq != d->seq + 1) d->pkt_len = 0;
+        d->started = 1;
+        d->serial = serial;
+        d->seq = seq + 1;
+        d->granule = (uint64_t)page_granule;
+
+        int is_continuation = (type & 0x01) != 0;
+        if (!is_continuation) d->pkt_len = 0; /* пакет не продовжується */
+        d->pkt_continued = is_continuation;
+
+        const uint8_t *body = io->buf;
+        size_t off = 0;
+        for (i = 0; i < nseg; ++i) {
+            uint8_t slen = segtab[i];
+            if (slen < 255) {
+                /* кінець пакета на цьому сегменті */
+                fo_status st = pkt_append(d, body + off, slen, NULL);
+                if (st != FO_OK) return st;
+                off += slen;
+                if (d->pkt_len == 0) continue; /* порожній пакет пропускаємо */
+                *out_packet = d->pkt;
+                d->last_granule = (uint64_t)page_granule;
+                d->last_granule_valid = 1;
+                if (out_granule)
+                    *out_granule = (i == nseg - 1) ? page_granule : -1;
+                int64_t plen = (int64_t)d->pkt_len;
+                d->pkt_len = 0;
+                return plen;
+            } else {
+                fo_status st = pkt_append(d, body + off, 255, NULL);
+                if (st != FO_OK) return st;
+                off += 255;
+            }
+        }
+        /* усі сегменти по 255 — пакет продовжиться наступною сторінкою */
+    }
+}
+
+double fo_demux_scan_duration(fo_bytes_io *io,
+                              int64_t *out_bytepos, double seek_seconds)
+{
+    if (!io) return -1.0;
+    int64_t saved_pos = (int64_t)io->pos;
+    int64_t target_granule = (seek_seconds > 0)
+                                 ? (int64_t)(seek_seconds * 48000.0)
+                                 : -1;
+    int64_t found_pos = -1;
+    int64_t last_granule = -1;
+    uint8_t hdr[27];
+
+    for (;;) {
+        int64_t page_start = (int64_t)io->pos;
+        if (!find_capture(io)) break;
+        if (!io_seek(io, (int64_t)io->pos - 4)) break;
+        page_start = (int64_t)io->pos;
+        if (!io_read(io, hdr, 27)) break;
+        if (memcmp(hdr, "OggS", 4) != 0 || hdr[4] != 0) continue;
+        int nseg = hdr[26];
+        uint8_t segtab[255];
+        if (nseg > 0 && !io_read(io, segtab, (size_t)nseg)) break;
+        size_t body_len = 0;
+        int i;
+        for (i = 0; i < nseg; ++i) body_len += segtab[i];
+        if (body_len > io->buf_cap) {
+            uint8_t *nb = (uint8_t *)realloc(io->buf, body_len);
+            if (!nb) break;
+            io->buf = nb;
+            io->buf_cap = body_len;
+        }
+        if (body_len > 0 && !io_read(io, io->buf, body_len)) break;
+
+        uint32_t crc_stored = rd32le(hdr + 22);
+        uint8_t crc_hdr[27];
+        memcpy(crc_hdr, hdr, 27);
+        memset(crc_hdr + 22, 0, 4);
+        uint32_t crc = ogg_crc_update(0, crc_hdr, 27);
+        crc = ogg_crc_update(crc, segtab, (size_t)nseg);
+        crc = ogg_crc_update(crc, io->buf, body_len);
+        if (crc != crc_stored) continue;
+
+        int64_t granule = (int64_t)rd64le(hdr + 6);
+        if (granule >= 0) last_granule = granule;
+        if (target_granule >= 0 && found_pos < 0 && granule >= target_granule)
+            found_pos = page_start;
+    }
+
+    /* джерело повертаємо туди, де було до сканування */
+    (void)io_seek(io, saved_pos);
+    if (out_bytepos) *out_bytepos = found_pos;
+    if (last_granule < 0) return -1.0;
+    return (double)last_granule / 48000.0;
+}
