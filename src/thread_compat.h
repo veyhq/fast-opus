@@ -14,8 +14,13 @@
 
 #if defined(_WIN32)
 #  define FO_WIN32_THREADS 1
-#elif defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+#elif defined(__linux__) || defined(__APPLE__) || defined(__unix__) || defined(__ANDROID__)
 #  define FO_PTHREAD_THREADS 1
+#elif defined(__EMSCRIPTEN__)
+/* Web: потоки вимкнено базово; Emscripten pthread потребує PROXY_TO_PTHREAD
+   у споживача. Бібліотека без потоків працює в pull-режимі (ScriptProcessor
+   тягне supply напряму, без decode-потоку). */
+#  define FO_NO_THREADS 1
 #endif
 
 #ifdef FO_WIN32_THREADS

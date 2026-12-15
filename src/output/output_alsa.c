@@ -1,11 +1,13 @@
 /*
  * output_alsa.c — Linux ALSA бекенд (push-модель, foreground supply-цикл).
  *
+ * Виявлення пристрою: кандидати по черзі — "default", "pipewire", "pulse",
+ * потім device hints системи (snd_device_name_hint), поки один не
+ * відкриється й не прийме hw-params. Це працює і поверх PipeWire/PulseAudio
+ * плагінів, і на голому ALSA.
+ *
  * snd_pcm_writei блокується сам; тому separate-поток рендеру тягне PCM
- * з движка через supply-колбек і пише у пристрій періодами. Це той самий
- * контракт, що pull-моделі WASAPI/CoreAudio, лише навпаки: пристрій
- * тут не викликає движок, а потік рендеру викликає обох.
- * Працює і поверх PulseAudio/PipeWire (ALSA-плагін "default").
+ * з движка через supply-колбек і пише у пристрій періодами.
  * Компіляція — тільки Linux (CMake; -lasound).
  */
 #include "output.h"
@@ -23,7 +25,49 @@ struct fo_output {
     void *supply_user;
     fo_thread thread;
     volatile int stop_req;
+    char device_name[64];
 };
+
+static int try_configure(snd_pcm_t *pcm, const fo_output_desc *desc, unsigned *rate_out) {
+    snd_pcm_hw_params_t *hw;
+    snd_pcm_hw_params_alloca(&hw);
+    if (snd_pcm_hw_params_any(pcm, hw) < 0) return -1;
+    if (snd_pcm_hw_params_set_access(pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED) < 0) return -1;
+    snd_pcm_format_t fmt = (desc->format == FO_PCM_FLOAT) ? SND_PCM_FORMAT_FLOAT_LE
+                                                          : SND_PCM_FORMAT_S16_LE;
+    if (snd_pcm_hw_params_set_format(pcm, hw, fmt) < 0) return -1;
+    unsigned rate = desc->sample_rate;
+    if (snd_pcm_hw_params_set_rate_near(pcm, hw, &rate, NULL) < 0) return -1;
+    if (snd_pcm_hw_params_set_channels(pcm, hw, desc->channels) < 0) return -1;
+
+    snd_pcm_uframes_t buffer_size = (desc->sample_rate * 2) / 10; /* 200 мс */
+    if (desc->latency_frames) buffer_size = desc->sample_rate / 10 + desc->latency_frames;
+    snd_pcm_uframes_t period_time = (desc->latency_frames)
+                                        ? (snd_pcm_uframes_t)(desc->latency_frames * 1000000u / desc->sample_rate)
+                                        : 20000; /* 20 мс */
+    snd_pcm_hw_params_set_buffer_time_near(pcm, hw, &buffer_size, NULL);
+    if (snd_pcm_hw_params_set_period_time_near(pcm, hw, &period_time, NULL) < 0) return -1;
+    if (snd_pcm_hw_params(pcm, hw) < 0) return -1;
+    if (rate_out) *rate_out = rate;
+    return 0;
+}
+
+static fo_status try_open_name(fo_output *o, const char *name, const fo_output_desc *desc) {
+    snd_pcm_t *pcm = NULL;
+    unsigned rate = 0;
+    if (snd_pcm_open(&pcm, name, SND_PCM_STREAM_PLAYBACK, 0) < 0) return FO_DEVICE_ERROR;
+    if (try_configure(pcm, desc, &rate) < 0) {
+        snd_pcm_close(pcm);
+        return FO_DEVICE_ERROR;
+    }
+    o->pcm = pcm;
+    strncpy(o->device_name, name, sizeof(o->device_name) - 1);
+    o->device_name[sizeof(o->device_name) - 1] = '\0';
+    /* Фактичну частоту пристрою не підмінюємо в desc: движок уже
+       ресемплить під desc->sample_rate; найближче ALSA-значення збігається
+       для всіх реальних пристроїв (44100/48000). */
+    return FO_OK;
+}
 
 static fo_status alsa_open(fo_output **out, const fo_output_desc *desc) {
     if (!out || !desc) return FO_INVALID_ARG;
@@ -31,32 +75,29 @@ static fo_status alsa_open(fo_output **out, const fo_output_desc *desc) {
     if (!o) return FO_OOM;
     o->desc = *desc;
 
-    int rc = snd_pcm_open(&o->pcm, "default", SND_PCM_STREAM_PLAYBACK, 0);
-    if (rc < 0) { free(o); return FO_DEVICE_ERROR; }
+    static const char *const candidates[] = { "default", "pipewire", "pulse" };
+    size_t i;
+    for (i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
+        if (try_open_name(o, candidates[i], desc) == FO_OK) { *out = o; return FO_OK; }
+    }
 
-    snd_pcm_hw_params_t *hw;
-    snd_pcm_hw_params_alloca(&hw);
-    if (snd_pcm_hw_params_any(o->pcm, hw) < 0) goto fail;
-    if (snd_pcm_hw_params_set_access(o->pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED) < 0) goto fail;
-    snd_pcm_format_t fmt = (desc->format == FO_PCM_FLOAT) ? SND_PCM_FORMAT_FLOAT_LE
-                                                          : SND_PCM_FORMAT_S16_LE;
-    if (snd_pcm_hw_params_set_format(o->pcm, hw, fmt) < 0) goto fail;
-    unsigned rate = desc->sample_rate;
-    if (snd_pcm_hw_params_set_rate_near(o->pcm, hw, &rate, NULL) < 0) goto fail;
-    if (snd_pcm_hw_params_set_channels(o->pcm, hw, desc->channels) < 0) goto fail;
+    /* hints системи: кожен playback-пристрій по черзі */
+    {
+        void **hints = NULL;
+        if (snd_device_name_hint(-1, "pcm", &hints) == 0 && hints) {
+            void **h;
+            for (h = hints; *h; ++h) {
+                const char *nm = snd_device_name_get_hint(*h, "NAME");
+                if (nm && try_open_name(o, nm, desc) == FO_OK) {
+                    snd_device_name_free_hint(hints);
+                    *out = o;
+                    return FO_OK;
+                }
+            }
+            snd_device_name_free_hint(hints);
+        }
+    }
 
-    snd_pcm_uframes_t buffer_size = (desc->sample_rate * 2) / 10; /* 200 мс */
-    if (desc->latency_frames) buffer_size = desc->sample_rate / 10 + desc->latency_frames;
-    snd_pcm_uframes_t period_time = (desc->latency_frames)
-                                        ? (snd_pcm_uframes_t)(desc->latency_frames * 1000000u / desc->sample_rate)
-                                        : 20000; /* 20 мс */
-    snd_pcm_hw_params_set_buffer_time_near(o->pcm, hw, &buffer_size, NULL);
-    if (snd_pcm_hw_params_set_period_time_near(o->pcm, hw, &period_time, NULL) < 0) goto fail;
-    if (snd_pcm_hw_params(o->pcm, hw) < 0) goto fail;
-    *out = o;
-    return FO_OK;
-fail:
-    snd_pcm_close(o->pcm);
     free(o);
     return FO_DEVICE_ERROR;
 }
@@ -117,6 +158,9 @@ static const fo_output_vtable alsa_vt = {
     "alsa", alsa_open, alsa_start, alsa_stop, alsa_close, alsa_write, alsa_queued
 };
 const fo_output_vtable *fo_output_platform(void) { return &alsa_vt; }
+
+fo_output_kind fo_output_platform_kind(void) { return FO_KIND_ALSA; }
+const char *fo_output_backend_name(void) { return "alsa"; }
 
 void fo_output_set_supply(fo_output *o, void *fn, void *user) {
     if (!o) return;

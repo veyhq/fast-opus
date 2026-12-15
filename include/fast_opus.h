@@ -196,6 +196,26 @@ FO_API fo_status fo_set_event_callback(void *engine_handle,
 /* Версія бібліотеки: major<<16 | minor<<8 | patch. */
 FO_API uint32_t fo_version(void);
 
+/* -------------------------------------------------- виявлення платформи */
+/*
+ * Вид аудіобекенду, підібраного під поточну платформу під час збірки.
+ * Хост може запитати ДО створення движка, щоб, напр., на Web поставити
+ * float-конфіг (WebAudio завжди float32) або на Android — вдвічі менший
+ * ring для низької латентності.
+ */
+typedef enum fo_platform_kind {
+    FO_PLATFORM_NONE      = 0, /* непідтримувана платформа */
+    FO_PLATFORM_WASAPI    = 1, /* Windows */
+    FO_PLATFORM_ALSA      = 2, /* Linux */
+    FO_PLATFORM_COREAUDIO = 3, /* macOS (без iOS) */
+    FO_PLATFORM_AAUDIO    = 4, /* Android */
+    FO_PLATFORM_WEB       = 5  /* Web / Emscripten */
+} fo_platform_kind;
+
+FO_API fo_platform_kind fo_platform(void);
+/* "wasapi"/"alsa"/"coreaudio"/"aaudio"/"web"/"none" */
+FO_API const char *fo_platform_name(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -77,7 +77,19 @@ void fo_mutex_unlock(fo_mutex *m) {
 }
 void fo_sleep_ms(uint32_t ms) { Sleep(ms); }
 
-#else /* POSIX pthread */
+#elif defined(FO_NO_THREADS)
+fo_status fo_thread_start(fo_thread *t, fo_thread_fn fn, void *arg, int high_priority) {
+    (void)t; (void)fn; (void)arg; (void)high_priority;
+    return FO_UNSUPPORTED;
+}
+void fo_thread_join(fo_thread *t) { (void)t; }
+fo_status fo_mutex_init(fo_mutex *m) { (void)m; return FO_OK; }
+void fo_mutex_deinit(fo_mutex *m) { (void)m; }
+void fo_mutex_lock(fo_mutex *m) { (void)m; }
+void fo_mutex_unlock(fo_mutex *m) { (void)m; }
+void fo_sleep_ms(uint32_t ms) { (void)ms; }
+
+#else /* POSIX pthread (Linux/macOS/Android) */
 #  include <pthread.h>
 #  include <sched.h>
 #  include <time.h>

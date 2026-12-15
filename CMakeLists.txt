@@ -14,6 +14,7 @@ if(MSVC)
 endif()
 
 option(FASTOPUS_SHARED "Будувати спільну бібліотеку (.dll/.so/.dylib) замість статичної" OFF)
+option(FASTOPUS_WASAPI_DEBUG "Діагностичний лог HRESULT WASAPI у stderr" OFF)
 option(FASTOPUS_EXAMPLES "Приклади play/opus2wav" ON)
 option(FASTOPUS_TESTS "Юніт-тести CTest" ON)
 option(FASTOPUS_STATIC_RUNTIME "Статичний CRT (MSVC /MT) для повної портативності" OFF)
@@ -49,17 +50,35 @@ add_library(fastopus ${_ftype}
   src/thread_compat.c
 )
 
-# Платформний аудіовивід: один бекенд на ОС за макросом платформи.
+# Платформний аудіовивід: один бекенд на ОС. Виявлення — тут, робоче
+# визначення платформи дублюється в output.h (FO_PLATFORM_*), щоб код і
+# збірка не розходилися. iOS не підтримується.
 if(WIN32)
   target_sources(fastopus PRIVATE src/output/output_wasapi.c src/output/wasapi_guids.c)
   target_link_libraries(fastopus PRIVATE ole32 avrt)
+  if(FASTOPUS_WASAPI_DEBUG)
+    target_compile_definitions(fastopus PRIVATE FO_WASAPI_DEBUG=1)
+  endif()
+elseif(ANDROID)
+  target_sources(fastopus PRIVATE src/output/output_aaudio.c)
+  target_link_libraries(fastopus PRIVATE aaudio)
+elseif(EMSCRIPTEN)
+  target_sources(fastopus PRIVATE src/output/output_web.c)
+  target_link_options(fastopus PRIVATE
+    "SHELL:-sEXPORTED_FUNCTIONS=[_fo_web_pull,_malloc,_free]")
 elseif(APPLE)
+  if(IOS)
+    message(FATAL_ERROR "fast-opus: iOS не підтримується (хости: Windows/Linux/macOS/Android/Web)")
+  endif()
   target_sources(fastopus PRIVATE src/output/output_coreaudio.c)
   target_link_libraries(fastopus PRIVATE
     "-framework CoreAudio" "-framework AudioToolbox" "-framework CoreFoundation")
-else()
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_sources(fastopus PRIVATE src/output/output_alsa.c)
   target_link_libraries(fastopus PRIVATE asound)
+else()
+  message(FATAL_ERROR "fast-opus: непідтримувана платформа '${CMAKE_SYSTEM_NAME}' "
+                      "(потрібні Windows, Linux, macOS, Android або Web/Emscripten)")
 endif()
 
 target_include_directories(fastopus PUBLIC

@@ -43,13 +43,53 @@ typedef struct fo_output_vtable {
     fo_output_queued_fn queued;
 } fo_output_vtable;
 
+/* ------------------------------------------------ виявлення платформи */
+/*
+ * Єдина точка класифікації платформи для всього движка: бекенд, потоки й
+ * CMake обираються за одним і тим самим значенням. iOS цілеспрямовано НЕ
+ * підтримується (хост — десктоп/Android/Web).
+ */
+typedef enum fo_output_kind {
+    FO_KIND_NONE      = 0, /* невідома/непідтримувана платформа */
+    FO_KIND_WASAPI    = 1, /* Windows */
+    FO_KIND_ALSA      = 2, /* Linux */
+    FO_KIND_COREAUDIO = 3, /* macOS (не iOS) */
+    FO_KIND_AAUDIO    = 4, /* Android */
+    FO_KIND_WEB       = 5  /* Web / Emscripten */
+} fo_output_kind;
+
+/* Платформові макроси, видимі усім TU без CMake-залежності: */
+#if defined(_WIN32) || defined(__CYGWIN__)
+#  define FO_PLATFORM_WASAPI 1
+#elif defined(__ANDROID__)
+#  define FO_PLATFORM_AAUDIO 1
+#elif defined(__EMSCRIPTEN__)
+#  define FO_PLATFORM_WEB 1
+#elif defined(__APPLE__) && !defined(TARGET_OS_IPHONE)
+#  ifndef __MAC_OS_X_VERSION_MIN_REQUIRED
+/* Чистий clang без -mmacosx-version-min: трактуємо Apple як macOS. */
+#    define FO_PLATFORM_COREAUDIO 1
+#  else
+#    define FO_PLATFORM_COREAUDIO 1
+#  endif
+#elif defined(__linux__)
+#  define FO_PLATFORM_ALSA 1
+#endif
+
+fo_output_kind fo_output_platform_kind(void);
+
 /* Реалізація бекенду поточної ОС; NULL якщо ОС не підтримується. */
 const fo_output_vtable *fo_output_platform(void);
 
 /* Зручна обгортка движка: відкрити дефолтний пристрій. */
 fo_status fo_output_open_default(fo_output **out, const fo_output_desc *desc);
 
-/* Реєстрація supply-колбеку (pull-моделі WASAPI/CoreAudio; ALSA — push-потік). */
+/* Реєстрація supply-колбеку (pull-моделі WASAPI/CoreAudio/AAudio/Web;
+   ALSA — push-потік рендеру, що тягне supply сам). */
 void fo_output_set_supply(fo_output *o, void *fn, void *user);
+
+/* Назва чинного бекенду для діагностики ("wasapi"/"alsa"/"coreaudio"/
+   "aaudio"/"web"/"none"). */
+const char *fo_output_backend_name(void);
 
 #endif /* FO_OUTPUT_H */

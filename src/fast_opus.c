@@ -392,3 +392,18 @@ fo_status fo_set_event_callback(void *engine_handle,
 uint32_t fo_version(void) {
     return (FO_VERSION_MAJOR << 16) | (FO_VERSION_MINOR << 8) | FO_VERSION_PATCH;
 }
+
+fo_platform_kind fo_platform(void) {
+    switch (fo_output_platform_kind()) {
+        case FO_KIND_WASAPI:    return FO_PLATFORM_WASAPI;
+        case FO_KIND_ALSA:      return FO_PLATFORM_ALSA;
+        case FO_KIND_COREAUDIO: return FO_PLATFORM_COREAUDIO;
+        case FO_KIND_AAUDIO:    return FO_PLATFORM_AAUDIO;
+        case FO_KIND_WEB:       return FO_PLATFORM_WEB;
+        default:                return FO_PLATFORM_NONE;
+    }
+}
+
+const char *fo_platform_name(void) {
+    return fo_output_backend_name();
+}
