@@ -118,7 +118,7 @@ static uint64_t aa_queued(fo_output *o) {
 }
 
 static const fo_output_vtable aa_vt = {
-    "aaudio", aa_open, aa_start, aa_stop, aa_close, aa_write, aa_queued
+    "aaudio", aa_open, aa_start, aa_stop, aa_close, aa_write, aa_queued, NULL
 };
 const fo_output_vtable *fo_output_platform(void) { return &aa_vt; }
 

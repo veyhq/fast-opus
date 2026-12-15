@@ -27,6 +27,8 @@ typedef fo_status (*fo_output_open_fn)(fo_output **out, const fo_output_desc *de
 typedef fo_status (*fo_output_start_fn)(fo_output *o);
 typedef fo_status (*fo_output_stop_fn)(fo_output *o);
 typedef void      (*fo_output_close_fn)(fo_output *o);
+/* Перелік render-пристроїв; записує до cap записів, повертає знайдено. */
+typedef uint32_t (*fo_output_list_fn)(fo_device_info *devs, uint32_t cap);
 /* Копіює фрейми у пристрій; повертає записані фрейми або код помилки.
    data — interleaved у desc.format. */
 typedef int64_t   (*fo_output_write_fn)(fo_output *o, const void *data, size_t frames);
@@ -41,6 +43,7 @@ typedef struct fo_output_vtable {
     fo_output_close_fn close;
     fo_output_write_fn write;
     fo_output_queued_fn queued;
+    fo_output_list_fn  list_devices; /* може бути NULL (бекенд без переліку) */
 } fo_output_vtable;
 
 /* ------------------------------------------------ виявлення платформи */

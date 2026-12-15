@@ -200,7 +200,7 @@ static uint64_t ca_queued(fo_output *o) {
 }
 
 static const fo_output_vtable ca_vt = {
-    "coreaudio", ca_open, ca_start, ca_stop, ca_close, ca_write, ca_queued
+    "coreaudio", ca_open, ca_start, ca_stop, ca_close, ca_write, ca_queued, NULL
 };
 const fo_output_vtable *fo_output_platform(void) { return &ca_vt; }
 

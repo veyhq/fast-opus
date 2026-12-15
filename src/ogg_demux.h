@@ -38,6 +38,10 @@ typedef struct fo_opus_head {
 
 fo_status fo_opus_head_parse(const uint8_t *pkt, size_t len, fo_opus_head_info *out);
 
+/* Розпарсити OpusTags (vendor + коментарі KEY=VALUE) у публічну структуру.
+   replay_gain_db = NAN, якщо R128_TRACK_GAIN/REPLAYGAIN_TRACK_GAIN відсутні. */
+fo_status fo_opus_tags_parse(const uint8_t *pkt, size_t len, fo_tags *out);
+
 /* --------------------------------------------------------------- стан */
 typedef struct fo_ogg_demux {
     fo_allocator alloc;   /* ефективний алокатор (pkt-аккумулятор) */

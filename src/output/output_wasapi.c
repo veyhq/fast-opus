@@ -608,9 +608,63 @@ static uint64_t wasapi_queued(fo_output *o) {
     return 0;
 }
 
+/* Перелік render endpoints: id = endpoint id, name = FriendlyName.
+   Потребує COM; без нього — порожньо (winmm caps імен не дають). */
+static uint32_t wasapi_list_devices(fo_device_info *devs, uint32_t cap) {
+    if (!devs || cap == 0) return 0;
+    fo_output tmp; memset(&tmp, 0, sizeof(tmp));
+    if (!com_acquire(&tmp)) return 0;
+    IMMDeviceEnumerator *en = NULL;
+    uint32_t n = 0;
+    if (SUCCEEDED(create_enumerator(&tmp, &en)) && en) {
+        IMMDevice *def = NULL;
+        LPWSTR def_id = NULL;
+        en->lpVtbl->GetDefaultAudioEndpoint(en, eRender, eConsole, &def);
+        if (def) { def->lpVtbl->GetId(def, &def_id); }
+        IMMDeviceCollection *coll = NULL;
+        if (SUCCEEDED(en->lpVtbl->EnumAudioEndpoints(en, eRender, DEVICE_STATE_ACTIVE, &coll)) && coll) {
+            UINT count = 0;
+            coll->lpVtbl->GetCount(coll, &count);
+            UINT i;
+            for (i = 0; i < count && n < cap; ++i) {
+                IMMDevice *dev = NULL;
+                if (FAILED(coll->lpVtbl->Item(coll, i, &dev)) || !dev) continue;
+                fo_device_info *di = &devs[n];
+                memset(di, 0, sizeof(*di));
+                LPWSTR id = NULL;
+                dev->lpVtbl->GetId(dev, &id);
+                if (id) {
+                    WideCharToMultiByte(CP_UTF8, 0, id, -1, di->id, (int)sizeof(di->id) - 1, NULL, NULL);
+                    di->is_default = (def_id && wcscmp(id, def_id) == 0) ? 1 : 0;
+                }
+                IPropertyStore *ps = NULL;
+                if (SUCCEEDED(dev->lpVtbl->OpenPropertyStore(dev, STGM_READ, &ps)) && ps) {
+                    PROPERTYKEY pk = {0xf299fda3, 0x8f68, 0x4952, {0x8d, 0x24, 0x95, 0x91, 0xde, 0x8f, 0x0b, 0x42}};
+                    PROPVARIANT pv; PropVariantInit(&pv);
+                    if (SUCCEEDED(ps->lpVtbl->GetValue(ps, &pk, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal) {
+                        WideCharToMultiByte(CP_UTF8, 0, pv.pwszVal, -1, di->name,
+                                            (int)sizeof(di->name) - 1, NULL, NULL);
+                    }
+                    PropVariantClear(&pv);
+                    ps->lpVtbl->Release(ps);
+                }
+                if (id) CoTaskMemFree(id);
+                dev->lpVtbl->Release(dev);
+                n++;
+            }
+            coll->lpVtbl->Release(coll);
+        }
+        if (def_id) CoTaskMemFree(def_id);
+        if (def) def->lpVtbl->Release(def);
+        en->lpVtbl->Release(en);
+    }
+    com_release_once(&tmp);
+    return n;
+}
+
 static const fo_output_vtable wasapi_vt = {
     "wasapi", wasapi_open, wasapi_start, wasapi_stop, wasapi_close,
-    wasapi_write, wasapi_queued
+    wasapi_write, wasapi_queued, wasapi_list_devices
 };
 
 const fo_output_vtable *fo_output_platform(void) { return &wasapi_vt; }

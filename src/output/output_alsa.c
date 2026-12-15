@@ -157,8 +157,55 @@ static uint64_t alsa_queued(fo_output *o) {
     return (avail < 0) ? 0 : (uint64_t)avail;
 }
 
+/* Кандидати + hints системи: id = ALSA name, name = NAME hint або id. */
+static uint32_t alsa_list_devices(fo_device_info *devs, uint32_t cap) {
+    if (!devs || cap == 0) return 0;
+    uint32_t n = 0;
+    static const char *const cands[] = { "default", "pipewire", "pulse" };
+    size_t i;
+    for (i = 0; i < sizeof(cands) / sizeof(cands[0]) && n < cap; ++i) {
+        snd_pcm_t *pcm = NULL;
+        if (snd_pcm_open(&pcm, cands[i], SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) == 0 && pcm) {
+            fo_device_info *di = &devs[n++];
+            memset(di, 0, sizeof(*di));
+            strncpy(di->id, cands[i], sizeof(di->id) - 1);
+            strncpy(di->name, cands[i], sizeof(di->name) - 1);
+            di->is_default = (i == 0) ? 1 : 0;
+            snd_pcm_close(pcm);
+        }
+    }
+    {
+        void **hints = NULL;
+        if (snd_device_name_hint(-1, "pcm", &hints) == 0 && hints) {
+            void **h;
+            for (h = hints; *h && n < cap; ++h) {
+                const char *nm = snd_device_name_get_hint(*h, "NAME");
+                if (!nm) continue;
+                uint32_t j; int dup = 0;
+                for (j = 0; j < n; ++j) if (strcmp(devs[j].id, nm) == 0) dup = 1;
+                if (dup) continue;
+                snd_pcm_t *pcm = NULL;
+                if (snd_pcm_open(&pcm, nm, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) < 0 || !pcm)
+                    continue;
+                fo_device_info *di = &devs[n++];
+                memset(di, 0, sizeof(*di));
+                strncpy(di->id, nm, sizeof(di->id) - 1);
+                const char *io = snd_device_name_get_hint(*h, "IOID");
+                if (io && strcmp(io, "Output") != 0 && strcmp(io, "Both") != 0) { n--; }
+                else {
+                    strncpy(di->name, nm, sizeof(di->name) - 1);
+                }
+                snd_pcm_close(pcm);
+            }
+            snd_device_name_free_hint(hints);
+        }
+    }
+    return n;
+}
+
 static const fo_output_vtable alsa_vt = {
-    "alsa", alsa_open, alsa_start, alsa_stop, alsa_close, alsa_write, alsa_queued
+    "alsa", alsa_open, alsa_start, alsa_stop, alsa_close, alsa_write, alsa_queued,
+    alsa_list_devices
 };
 const fo_output_vtable *fo_output_platform(void) { return &alsa_vt; }
 

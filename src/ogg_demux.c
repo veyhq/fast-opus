@@ -15,6 +15,7 @@
 #include "ogg_demux.h"
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 
 static void *a_alloc(const fo_allocator *a, size_t n) {
     if (a && a->alloc) return a->alloc(n, a->user);
@@ -161,7 +162,67 @@ fo_status fo_opus_head_parse(const uint8_t *pkt, size_t len, fo_opus_head_info *
     out->output_gain = (int16_t)(pkt[16] | (pkt[17] << 8));
     out->channel_mapping = pkt[18];
     if (out->version != 1) return FO_UNSUPPORTED;
-    if (out->channels != 1 && out->channels != 2) return FO_UNSUPPORTED;
+    /* Скелет 5.1: channel_mapping family 1 із N>2 каналами приймаємо
+       (декодер лишаємо на 2 канальності даунміксу — повний мультичанельний
+       шлях потребує окремого формату кільця, це наступний крок). */
+    if (out->channels == 0 || out->channels > 8) return FO_UNSUPPORTED;
+    if (out->channel_mapping == 0 && out->channels > 2) return FO_UNSUPPORTED;
+    return FO_OK;
+}
+
+static void copy_str(char *dst, size_t cap, const uint8_t *src, size_t n) {
+    size_t m = n < cap - 1 ? n : cap - 1;
+    memcpy(dst, src, m);
+    dst[m] = '\0';
+}
+
+fo_status fo_opus_tags_parse(const uint8_t *pkt, size_t len, fo_tags *out) {
+    size_t pos;
+    uint32_t vendor_len, count, i;
+    if (!pkt || !out || len < 16) return FO_BAD_PACKET;
+    if (memcmp(pkt, "OpusTags", 8) != 0) return FO_BAD_PACKET;
+    memset(out, 0, sizeof(*out));
+    out->replay_gain_db = (double)NAN;
+    pos = 8;
+    vendor_len = rd32le(pkt + pos); pos += 4;
+    if (pos + vendor_len > len) return FO_BAD_PACKET;
+    copy_str(out->vendor, sizeof(out->vendor), pkt + pos, vendor_len);
+    pos += vendor_len;
+    if (pos + 4 > len) return FO_BAD_PACKET;
+    count = rd32le(pkt + pos); pos += 4;
+    out->comment_count = count;
+    for (i = 0; i < count; ++i) {
+        uint32_t clen;
+        const uint8_t *c;
+        size_t eq = 0;
+        int has_eq = 0;
+        if (pos + 4 > len) break;
+        clen = rd32le(pkt + pos); pos += 4;
+        if (pos + clen > len) break;
+        c = pkt + pos;
+        {
+            size_t k;
+            for (k = 0; k < clen; ++k) { if (c[k] == '=') { eq = k; has_eq = 1; break; } }
+        }
+        if (has_eq) {
+            const uint8_t *val = c + eq + 1;
+            size_t vlen = clen - eq - 1;
+            if (eq == 5 && memcmp(c, "TITLE", 5) == 0) copy_str(out->title, sizeof(out->title), val, vlen);
+            else if (eq == 6 && memcmp(c, "ARTIST", 6) == 0) copy_str(out->artist, sizeof(out->artist), val, vlen);
+            else if (eq == 5 && memcmp(c, "ALBUM", 5) == 0) copy_str(out->album, sizeof(out->album), val, vlen);
+            else if (eq == 4 && memcmp(c, "DATE", 4) == 0) copy_str(out->date, sizeof(out->date), val, vlen);
+            else if (eq == 15 && memcmp(c, "R128_TRACK_GAIN", 15) == 0) {
+                char tmp[32]; size_t m = vlen < sizeof(tmp) - 1 ? vlen : sizeof(tmp) - 1;
+                memcpy(tmp, val, m); tmp[m] = '\0';
+                out->replay_gain_db = strtod(tmp, NULL) / 256.0; /* Q7.8 */
+            } else if (eq == 23 && memcmp(c, "REPLAYGAIN_TRACK_GAIN", 23) == 0) {
+                char tmp[32]; size_t m = vlen < sizeof(tmp) - 1 ? vlen : sizeof(tmp) - 1;
+                memcpy(tmp, val, m); tmp[m] = '\0';
+                out->replay_gain_db = strtod(tmp, NULL);
+            }
+        }
+        pos += clen;
+    }
     return FO_OK;
 }
 

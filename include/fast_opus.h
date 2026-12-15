@@ -154,6 +154,11 @@ FO_API fo_status fo_open_file(void *engine_handle, const char *path);
 FO_API fo_status fo_open_memory(void *engine_handle,
                                 const uint8_t *data, size_t len);
 
+/* Поставити файл у чергу gapless-відтворення: після природного EOF
+   поточного джерела движок сам відкриє наступне без паузи рендеру.
+   Пуш- і pull-API чергу не використовують. Повертає FO_OK/FO_NOT_OPEN. */
+FO_API fo_status fo_enqueue_file(void *engine_handle, const char *path);
+
 /* Джерело через callback читання (для мережі/архівів/вбудованих систем). */
 typedef int64_t (*fo_read_fn)(void *user, uint8_t *buf, size_t len);
 typedef int64_t (*fo_seek_fn)(void *user, int64_t offset, int whence);
@@ -195,6 +200,42 @@ FO_API fo_status fo_set_event_callback(void *engine_handle,
 
 /* Версія бібліотеки: major<<16 | minor<<8 | patch. */
 FO_API uint32_t fo_version(void);
+
+/* ---------------------------------------------------------- пристрої -- */
+/*
+ * Опис одного render-пристрою платформи. `id` — стабільний у межах
+ * запуску процесу рядок бекенду (WASAPI endpoint id, ALSA name,
+ * CoreAudio device UID тощо); порожній id у fo_output_desc означає
+ * «default». Перелік не є живим: пристрої, підключені після виклику,
+ * не зʼявляються без повторного виклику.
+ */
+typedef struct fo_device_info {
+    char     id[128];       /* стабільний ідентифікатор для відкриття */
+    char     name[128];     /* дружнє імʼя для людини */
+    uint32_t channels;      /* максимум каналів (0 = невідомо) */
+    uint32_t sample_rate;   /* рідна частота (0 = невідомо) */
+    int      is_default;    /* 1 = системний пристрій виводу за замовчуванням */
+} fo_device_info;
+
+/* Перелічити render-пристрої поточної платформи.
+   Записує до `cap` записів; повертає кількість ЗАПИСАНИХ (не знайдено).
+   devs=NULL або cap=0 — лише підрахунок доступних (backends без переліку
+   повертають 0). Николи не падає. */
+FO_API uint32_t fo_list_devices(fo_device_info *devs, uint32_t cap);
+
+/* Метадані OpusTags відкритого джерела (vendor + коментарі KEY=VALUE).
+   Повертає FO_OK і заповнює out (рядки належать движку до наступного
+   open/close), FO_NOT_OPEN якщо теги ще не прочитано. */
+typedef struct fo_tags {
+    char vendor[128];
+    char title[256];
+    char artist[256];
+    char album[256];
+    char date[32];
+    double replay_gain_db;   /* R128_TRACK_GAIN/REPLAYGAIN_TRACK_GAIN, NAN якщо відсутній */
+    uint32_t comment_count;
+} fo_tags;
+FO_API fo_status fo_get_tags(void *engine_handle, fo_tags *out);
 
 /* -------------------------------------------------- виявлення платформи */
 /*
