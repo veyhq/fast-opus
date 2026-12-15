@@ -112,6 +112,8 @@ endif()
 add_library(fastopus ${_ftype}
   src/fast_opus.c
   src/decoder.c
+  src/tags_io.c
+  src/ttml.c
   src/ogg_demux.c
   src/ring_buffer.c
   src/resampler.c
@@ -205,7 +207,7 @@ install(FILES include/fast_opus.h DESTINATION include)
 # ------------------------------------------------------------------ tests ---
 if(FASTOPUS_TESTS)
   enable_testing()
-  foreach(t test_ogg test_decoder test_ring test_resampler test_engine)
+  foreach(t test_ogg test_decoder test_ring test_resampler test_engine test_tags test_ttml)
     add_executable(${t} tests/${t}.c)
     target_link_libraries(${t} PRIVATE fastopus)
     add_test(NAME ${t} COMMAND ${t})

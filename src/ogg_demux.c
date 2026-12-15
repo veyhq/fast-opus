@@ -16,6 +16,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
+#include <stdio.h>
 
 static void *a_alloc(const fo_allocator *a, size_t n) {
     if (a && a->alloc) return a->alloc(n, a->user);
@@ -207,6 +208,7 @@ fo_status fo_opus_tags_parse(const uint8_t *pkt, size_t len, fo_tags *out) {
         if (has_eq) {
             const uint8_t *val = c + eq + 1;
             size_t vlen = clen - eq - 1;
+            int known = 1;
             if (eq == 5 && memcmp(c, "TITLE", 5) == 0) copy_str(out->title, sizeof(out->title), val, vlen);
             else if (eq == 6 && memcmp(c, "ARTIST", 6) == 0) copy_str(out->artist, sizeof(out->artist), val, vlen);
             else if (eq == 5 && memcmp(c, "ALBUM", 5) == 0) copy_str(out->album, sizeof(out->album), val, vlen);
@@ -219,11 +221,119 @@ fo_status fo_opus_tags_parse(const uint8_t *pkt, size_t len, fo_tags *out) {
                 char tmp[32]; size_t m = vlen < sizeof(tmp) - 1 ? vlen : sizeof(tmp) - 1;
                 memcpy(tmp, val, m); tmp[m] = '\0';
                 out->replay_gain_db = strtod(tmp, NULL);
+            } else known = 0;
+            if (!known && out->custom_count < FO_MAX_CUSTOM_TAGS) {
+                copy_str(out->custom[out->custom_count].key,
+                         sizeof(out->custom[0].key), c, eq);
+                copy_str(out->custom[out->custom_count].value,
+                         sizeof(out->custom[0].value), val, vlen);
+                out->custom_count++;
             }
         }
         pos += clen;
     }
     return FO_OK;
+}
+
+static void wr32le(uint8_t *p, uint32_t v) {
+    p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8); p[2]=(uint8_t)(v>>16); p[3]=(uint8_t)(v>>24);
+}
+
+static int key_valid(const char *k) {
+    /* OpusTags KEY: ASCII без пробілів і символу '='; верхній регістр
+       нормалізуємо при записі, тут лише перевіряємо придатність. */
+    int i;
+    if (!k || !k[0]) return 0;
+    for (i = 0; k[i]; ++i) {
+        unsigned char c = (unsigned char)k[i];
+        if (c <= 0x20 || c >= 0x7f || c == '=' || c == '{' || c == '}') return 0;
+    }
+    return 1;
+}
+
+static void key_upper(char *dst, size_t cap, const char *src) {
+    size_t i;
+    for (i = 0; src[i] && i < cap - 1; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 'a' + 'A');
+        dst[i] = (char)c;
+    }
+    dst[i] = '\0';
+}
+
+fo_status fo_opus_tags_build(const fo_tags *tags, uint8_t **out_pkt, size_t *out_len,
+                             const fo_allocator *alloc)
+{
+    /* Коментарі для запису: відомі поля (якщо непорожні) + custom.
+       replay_gain: NAN пропускаємо; інакше R128 у Q7.8. */
+    struct { const char *key; const char *val; } rows[40];
+    int nrows = 0;
+    size_t total, pos;
+    uint32_t vendor_len;
+    const char *vendor;
+    if (!tags || !out_pkt || !out_len) return FO_INVALID_ARG;
+    vendor = tags->vendor[0] ? tags->vendor : "fast-opus";
+    vendor_len = (uint32_t)strlen(vendor);
+
+    if (tags->title[0])  { rows[nrows].key = "TITLE";  rows[nrows++].val = tags->title; }
+    if (tags->artist[0]) { rows[nrows].key = "ARTIST"; rows[nrows++].val = tags->artist; }
+    if (tags->album[0])  { rows[nrows].key = "ALBUM";  rows[nrows++].val = tags->album; }
+    if (tags->date[0])   { rows[nrows].key = "DATE";   rows[nrows++].val = tags->date; }
+    {
+        uint32_t i, cn = tags->custom_count;
+        if (cn > FO_MAX_CUSTOM_TAGS) cn = FO_MAX_CUSTOM_TAGS;
+        for (i = 0; i < cn; ++i) {
+            if (!key_valid(tags->custom[i].key)) return FO_INVALID_ARG;
+            if (nrows >= 39) break;
+            rows[nrows].key = tags->custom[i].key;
+            rows[nrows++].val = tags->custom[i].value;
+        }
+    }
+
+    total = 8 + 4 + vendor_len + 4;
+    {
+        int i;
+        for (i = 0; i < nrows; ++i)
+            total += 4 + strlen(rows[i].key) + 1 + strlen(rows[i].val);
+    }
+    if (!isnan(tags->replay_gain_db)) total += 4 + 15 + 1 + 16;
+
+    {
+        uint8_t *pkt = (uint8_t *)a_alloc(alloc, total);
+        if (!pkt) return FO_OOM;
+        memcpy(pkt, "OpusTags", 8);
+        pos = 8;
+        wr32le(pkt + pos, vendor_len); pos += 4;
+        memcpy(pkt + pos, vendor, vendor_len); pos += vendor_len;
+        wr32le(pkt + pos, (uint32_t)nrows + (!isnan(tags->replay_gain_db) ? 1u : 0u)); pos += 4;
+        {
+            int i;
+            for (i = 0; i < nrows; ++i) {
+                char kup[64];
+                size_t kl, vl = strlen(rows[i].val);
+                key_upper(kup, sizeof(kup), rows[i].key);
+                kl = strlen(kup);
+                wr32le(pkt + pos, (uint32_t)(kl + 1 + vl)); pos += 4;
+                memcpy(pkt + pos, kup, kl); pos += kl;
+                pkt[pos++] = '=';
+                memcpy(pkt + pos, rows[i].val, vl); pos += vl;
+            }
+        }
+        if (!isnan(tags->replay_gain_db)) {
+            char tmp[24];
+            int q = (int)lrint(tags->replay_gain_db * 256.0);
+            size_t tl;
+            snprintf(tmp, sizeof(tmp), "%d", q);
+            tl = strlen(tmp);
+            wr32le(pkt + pos, (uint32_t)(15 + 1 + tl)); pos += 4;
+            memcpy(pkt + pos, "R128_TRACK_GAIN", 15); pos += 15;
+            pkt[pos++] = '=';
+            memcpy(pkt + pos, tmp, tl); pos += tl;
+        }
+        *out_pkt = pkt;
+        *out_len = pos;
+        return FO_OK;
+    }
 }
 
 static fo_status pkt_append(fo_ogg_demux *d, const uint8_t *data, size_t len) {

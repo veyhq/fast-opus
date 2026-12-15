@@ -234,8 +234,82 @@ typedef struct fo_tags {
     char date[32];
     double replay_gain_db;   /* R128_TRACK_GAIN/REPLAYGAIN_TRACK_GAIN, NAN якщо відсутній */
     uint32_t comment_count;
+    /* Довільні коментарі KEY=VALUE понад відомі поля (перші FO_MAX_CUSTOM).
+       Ключі нормалізуються в ASCII upper-case при записі; читання зберігає
+       як є у файлі. Пропущені понад ліміт не губляться при записі, якщо
+       користувач передав їх у fo_tags_write_* через custom_count. */
+    struct { char key[64]; char value[256]; } custom[16];
+    uint32_t custom_count;
 } fo_tags;
 FO_API fo_status fo_get_tags(void *engine_handle, fo_tags *out);
+
+#define FO_MAX_CUSTOM_TAGS 16
+
+/* Записати ГОТОВИЙ OpusTags-пакет у файл напряму (для великих значень
+   на кшталт LYRICS/TTML, що не влазять у fo_tags.custom[].value):
+   та сама семантика заміни/вставки, що й fo_tags_write_file. */
+FO_API fo_status fo_tags_write_packet_file(const char *path, const uint8_t *pkt, size_t len);
+
+/* Записати теги у файл .opus: якщо OpusTags відсутній — вставляє після
+   OpusHead-сторінки; якщо є — замінює його вміст (інші сторінки і їхні
+   CRC/granule не чіпляються, serial/seq лишаються коректними, бо нова
+   OpusTags-сторінка успадковує granule старої або займає seq старої).
+   Порожні поля (title[0]==0 тощо) пропускаються; vendor порожній →
+   "fast-opus". replay_gain_db==NAN — поле не пишеться, інакше пишеться
+   R128_TRACK_GAIN у Q7.8. custom[i] пишуться як KEY=value.
+   Файл переписується цілком (temp + rename для атомарності на write-шляху
+   через fopen "wb" напряму — для локальних файлів прийнятно).
+   Повертає FO_OK, FO_INVALID_ARG, FO_NOT_OPEN, FO_OOM, FO_UNSUPPORTED
+   (файл не Opus/Ogg або OpusHead не знайдено). */
+FO_API fo_status fo_tags_write_file(const char *path, const fo_tags *tags);
+
+/* Прочитати теги з файлу напряму (без створення движка): FO_OK + out,
+   або FO_NOT_OPEN/FO_BAD_PACKET якщо OpusTags відсутній/битий. */
+FO_API fo_status fo_tags_read_file(const char *path, fo_tags *out);
+
+/* ---------------------------------------------------------- тексти/TTML */
+/*
+ * Нативна підтримка текстів пісень у форматі TTML (Timed Text Markup
+ * Language, W3C) всередині OpusTags як VALUE ключа LYRICS/TTML (повний
+ * XML TTML як UTF-8 рядок). Формат обміну з хостами (vey тощо):
+ *   - читання: fo_lyrics_read_file парсить TTML у рядки з таймкодами;
+ *   - запис: fo_lyrics_write_file кладе TTML XML у OpusTags/LYRICS
+ *     і/або генерує його зі структури рядків.
+ * Окремий TTML-файл поруч із аудіо (sidecar) теж підтримується:
+ * fo_ttml_read_file / fo_ttml_write_file працюють із чистим TTML XML.
+ */
+typedef struct fo_lyric_line {
+    double begin_s;        /* початок рядка, секунди від старту треку */
+    double end_s;          /* кінець рядка (0 = не заданий) */
+    char   text[512];      /* текст рядка (UTF-8, без розмітки) */
+    int    is_background;  /* 1 = бек-вокал/дубль (role=bgi) */
+} fo_lyric_line;
+
+#define FO_MAX_LYRIC_LINES 4096
+
+typedef struct fo_lyrics {
+    fo_lyric_line lines[FO_MAX_LYRIC_LINES];
+    uint32_t      count;
+    char          title[256];   /* з TTML metadata/title, якщо є */
+    char          lang[16];     /* xml:lang кореня TTML, якщо є */
+} fo_lyrics;
+
+/* Парсинг TTML XML (UTF-8, нуль-термінований) у структуру рядків. */
+FO_API fo_status fo_ttml_parse(const char *xml, fo_lyrics *out);
+/* Генерація TTML XML із структури; out_* виділяє через allocator хоста
+   (NULL-алокатор = malloc; звільняти тим самим free/use-allocator). */
+FO_API fo_status fo_ttml_build(const fo_lyrics *in, char **out_xml,
+                               const fo_allocator *alloc);
+/* Читання sidecar TTML-файлу (<audio>.ttml або довільний шлях). */
+FO_API fo_status fo_ttml_read_file(const char *path, fo_lyrics *out);
+FO_API fo_status fo_ttml_write_file(const char *path, const fo_lyrics *in);
+
+/* Тексти, вшиті в OpusTags файлу (ключ LYRICS). */
+FO_API fo_status fo_lyrics_read_file(const char *opus_path, fo_lyrics *out);
+/* Записати TTML як LYRICS у OpusTags файлу (інші теги зберігаються). */
+FO_API fo_status fo_lyrics_write_file(const char *opus_path, const fo_lyrics *in);
+/* Тексти відкритого движком джерела (після pull перших пакетів). */
+FO_API fo_status fo_get_lyrics(void *engine_handle, fo_lyrics *out);
 
 /* -------------------------------------------------- виявлення платформи */
 /*

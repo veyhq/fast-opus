@@ -42,6 +42,12 @@ fo_status fo_opus_head_parse(const uint8_t *pkt, size_t len, fo_opus_head_info *
    replay_gain_db = NAN, якщо R128_TRACK_GAIN/REPLAYGAIN_TRACK_GAIN відсутні. */
 fo_status fo_opus_tags_parse(const uint8_t *pkt, size_t len, fo_tags *out);
 
+/* Серіалізувати теги в OpusTags-пакет (vendor + коментарі). Ключі
+   normalізуються: пробіли/{} не допускаються (відхиляються записом).
+   Повертає довжину пакета через out_len або FO_INVALID_ARG/OOM. */
+fo_status fo_opus_tags_build(const fo_tags *tags, uint8_t **out_pkt, size_t *out_len,
+                             const fo_allocator *alloc);
+
 /* --------------------------------------------------------------- стан */
 typedef struct fo_ogg_demux {
     fo_allocator alloc;   /* ефективний алокатор (pkt-аккумулятор) */
