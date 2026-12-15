@@ -441,12 +441,21 @@ void celt_synthesis(const CELTMode *mode, celt_norm *X, celt_sig * out_syn[],
          clt_mdct_backward(&mode->mdct, &freq[b], out_syn[0]+NB*b, mode->window, overlap, shift, B, arch);
    } else {
       /* Normal case (mono or stereo) */
+      /* fast-opus: тиша — memset замість IMDCT нулів (частотний вміст при
+         silence порожній denormalise_bands-ом, тож FFT нулів не потрібен). */
+      if (silence)
+      {
+         c=0; do {
+            OPUS_CLEAR(out_syn[c], N + (overlap>>1));
+         } while (++c<CC);
+      } else {
       c=0; do {
          denormalise_bands(mode, X+c*N, freq, oldBandE+c*nbEBands, start, effEnd, M,
                downsample, silence);
          for (b=0;b<B;b++)
             clt_mdct_backward(&mode->mdct, &freq[b], out_syn[c]+NB*b, mode->window, overlap, shift, B, arch);
       } while (++c<CC);
+      }
    }
    /* Saturate IMDCT output so that we can't overflow in the pitch postfilter
       or in the */

@@ -301,6 +301,9 @@ typedef struct {
     opus_int                    ltp_mem_length;                     /* Length of LTP memory                                             */
     opus_int                    LPC_order;                          /* LPC order                                                        */
     opus_int16                  prevNLSF_Q15[ MAX_LPC_ORDER ];      /* Used to interpolate LSFs                                         */
+    /* fast-opus: кеш PredCoef попереднього кадру для reuse при
+       NLSFInterpCoef_Q2==0 (пропозиція workflow, верифіковано SAFE) */
+    opus_int16                  prevPredCoef_Q12[ MAX_LPC_ORDER ];
     opus_int                    first_frame_after_reset;            /* Flag for deactivating NLSF interpolation                         */
     const opus_uint8            *pitch_lag_low_bits_iCDF;           /* Pointer to iCDF table for low bits of pitch lag index            */
     const opus_uint8            *pitch_contour_iCDF;                /* Pointer to iCDF table for pitch contour index                    */

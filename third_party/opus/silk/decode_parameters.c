@@ -61,6 +61,12 @@ void silk_decode_parameters(
     }
 
     if( psDec->indices.NLSFInterpCoef_Q2 < 4 ) {
+        /* fast-opus: при коефіцієнті 0 інтерполяція дорівнює попередньому
+           NLSF — PredCoef[0] можна взяти з кешу попереднього кадру замість
+           другого NLSF2A (той самий результат, менше роботи). */
+        if( psDec->indices.NLSFInterpCoef_Q2 == 0 && !psDec->lossCnt && !psDec->first_frame_after_reset ) {
+            silk_memcpy( psDecCtrl->PredCoef_Q12[ 0 ], psDec->prevPredCoef_Q12, psDec->LPC_order * sizeof( opus_int16 ) );
+        } else {
         /* Calculation of the interpolated NLSF0 vector from the interpolation factor, */
         /* the previous NLSF1, and the current NLSF1                                   */
         for( i = 0; i < psDec->LPC_order; i++ ) {
@@ -70,12 +76,14 @@ void silk_decode_parameters(
 
         /* Convert NLSF parameters to AR prediction filter coefficients */
         silk_NLSF2A( psDecCtrl->PredCoef_Q12[ 0 ], pNLSF0_Q15, psDec->LPC_order, psDec->arch );
+        }
     } else {
         /* Copy LPC coefficients for first half from second half */
         silk_memcpy( psDecCtrl->PredCoef_Q12[ 0 ], psDecCtrl->PredCoef_Q12[ 1 ], psDec->LPC_order * sizeof( opus_int16 ) );
     }
 
     silk_memcpy( psDec->prevNLSF_Q15, pNLSF_Q15, psDec->LPC_order * sizeof( opus_int16 ) );
+    silk_memcpy( psDec->prevPredCoef_Q12, psDecCtrl->PredCoef_Q12[ 1 ], psDec->LPC_order * sizeof( opus_int16 ) );
 
     /* After a packet loss do BWE of LPC coefs */
     if( psDec->lossCnt ) {

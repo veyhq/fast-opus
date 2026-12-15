@@ -170,6 +170,10 @@ void silk_decode_core(
 
         /* Long-term prediction */
         if( signalType == TYPE_VOICED ) {
+            /* fast-opus: restrict-локалі для авто-векторизації цього циклу */
+            opus_int32 *OPUS_RESTRICT sLTPw = sLTP_Q15;
+            opus_int32 *OPUS_RESTRICT presw = pres_Q14;
+            (void)sLTPw; (void)presw;
             /* Set up pointer */
             pred_lag_ptr = &sLTP_Q15[ sLTP_buf_idx - lag + LTP_ORDER / 2 ];
             for( i = 0; i < psDec->subfr_length; i++ ) {
@@ -184,10 +188,10 @@ void silk_decode_core(
                 pred_lag_ptr++;
 
                 /* Generate LPC excitation */
-                pres_Q14[ i ] = silk_ADD_LSHIFT32( pexc_Q14[ i ], LTP_pred_Q13, 1 );
+                presw[ i ] = silk_ADD_LSHIFT32( pexc_Q14[ i ], LTP_pred_Q13, 1 );
 
                 /* Update states */
-                sLTP_Q15[ sLTP_buf_idx ] = silk_LSHIFT( pres_Q14[ i ], 1 );
+                sLTPw[ sLTP_buf_idx ] = silk_LSHIFT( presw[ i ], 1 );
                 sLTP_buf_idx++;
             }
         } else {

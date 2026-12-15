@@ -265,6 +265,23 @@ void clt_mdct_backward_c(const mdct_lookup *l, kiss_fft_scalar *in, kiss_fft_sca
       kiss_fft_scalar * OPUS_RESTRICT yp = out+(overlap>>1);
       const kiss_twiddle_scalar * OPUS_RESTRICT t = &trig[0];
       const opus_int16 * OPUS_RESTRICT bitrev = l->kfft[shift]->bitrev;
+      /* fast-opus: stride==1 — найчастіший випадок (один декодер, без
+         downmix-копіювання); дублюємо цикл без множень, else — як було. */
+      if (stride==1)
+      {
+         for(i=0;i<N4;i++)
+         {
+            int rev;
+            kiss_fft_scalar yr, yi;
+            rev = *bitrev++;
+            yr = ADD32_ovflw(S_MUL(*xp2, t[i]), S_MUL(*xp1, t[N4+i]));
+            yi = SUB32_ovflw(S_MUL(*xp1, t[i]), S_MUL(*xp2, t[N4+i]));
+            yp[2*rev+1] = yr;
+            yp[2*rev] = yi;
+            xp1+=2;
+            xp2-=2;
+         }
+      } else
       for(i=0;i<N4;i++)
       {
          int rev;
