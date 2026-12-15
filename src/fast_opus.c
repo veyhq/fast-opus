@@ -143,7 +143,12 @@ int64_t fo_read_pcm(void *engine_handle, void *data, size_t max_frames) {
     }
     if (!data) return (int64_t)fo_ring_available_read(&e->ring);
     uint64_t got = fo_ring_read(&e->ring, data, max_frames);
-    if (got == 0) return FO_UNDERFLOW;
+    if (got == 0) {
+        /* Справжній кінець потоку відрізняємо від тимчасової порожнечі:
+           інакше хост крутиться вічно, читаючи UNDERFLOW на тиші. */
+        if (FO_ATOMIC_LOAD_INT(&e->eof)) return FO_EOF;
+        return FO_UNDERFLOW;
+    }
     FO_ATOMIC_FETCH_ADD_U64(&e->st_frames_out, got);
     FO_ATOMIC_FETCH_ADD_U64(&e->total_played_frames, got);
     return (int64_t)got;
@@ -260,6 +265,20 @@ fo_status fo_play(void *engine_handle) {
     fo_status st = ensure_output(e);
     if (st != FO_OK) { fo_mutex_unlock(&e->mutex); return st; }
 
+    /* Рестарт після EOF/stop: перемотування на початок джерела, інакше
+       supply назавжди бачить eof=1 і пише тишу. fo_seek_seconds сам бере
+       м'ютекс — тому відпускаємо тут і викликаємо внутрішню логіку нижче
+       через повторний захват після seek'у. */
+    if (e->opened && FO_ATOMIC_LOAD_INT(&e->eof) &&
+        FO_ATOMIC_LOAD_INT(&e->state) == FO_STATE_ENDED) {
+        fo_mutex_unlock(&e->mutex);
+        st = fo_seek_seconds(engine_handle, 0.0);
+        if (st != FO_OK) return st;
+        fo_mutex_lock(&e->mutex);
+        st = ensure_output(e);
+        if (st != FO_OK) { fo_mutex_unlock(&e->mutex); return st; }
+    }
+
     const fo_output_vtable *vt = fo_output_platform();
     /* supply завжди float/int за конфігом; реєструємо колбек для бекенду */
     fo_output_set_supply(e->output,
@@ -294,13 +313,22 @@ fo_status fo_play(void *engine_handle) {
 fo_status fo_pause(void *engine_handle) {
     fo_engine *e = cast(engine_handle);
     if (!e) return FO_INVALID_ARG;
+    /* Чесна пауза: зупиняємо пристрій (інакше supply продовжує грати).
+       Стан ставимо ДО stop, щоб supply/потік декодера не тягнули пакети
+       під час зупинки; м'ютекс на час stop не тримаємо (join усередині). */
     fo_engine_set_state(e, FO_STATE_PAUSED);
+    const fo_output_vtable *vt = fo_output_platform();
+    if (e->output && vt && vt->stop) (void)vt->stop(e->output);
     return FO_OK;
 }
 
 fo_status fo_resume(void *engine_handle) {
     fo_engine *e = cast(engine_handle);
     if (!e) return FO_INVALID_ARG;
+    if (!e->output) return FO_NOT_OPEN;
+    const fo_output_vtable *vt = fo_output_platform();
+    fo_status st = vt->start(e->output);
+    if (st != FO_OK) return st;
     fo_engine_set_state(e, FO_STATE_PLAYING);
     return FO_OK;
 }
@@ -308,7 +336,8 @@ fo_status fo_resume(void *engine_handle) {
 fo_status fo_stop(void *engine_handle) {
     fo_engine *e = cast(engine_handle);
     if (!e) return FO_INVALID_ARG;
-    fo_mutex_lock(&e->mutex);
+    /* НЕ тримаємо м'ютекс на час join: render-потік пристрою всередині
+       supply бере той самий м'ютекс (lazy pull) — утримання = дедлок. */
     const fo_output_vtable *vt = fo_output_platform();
     if (e->output && vt && vt->stop) vt->stop(e->output);
     if (e->decode_thread_running) {
@@ -317,7 +346,6 @@ fo_status fo_stop(void *engine_handle) {
         e->decode_thread_running = 0;
     }
     fo_engine_set_state(e, FO_STATE_STOPPED);
-    fo_mutex_unlock(&e->mutex);
     return FO_OK;
 }
 
@@ -369,7 +397,17 @@ fo_status fo_seek_seconds(void *engine_handle, double seconds) {
                                                               ? e->cfg.target_sample_rate : 48000));
         FO_ATOMIC_STORE_U64(&e->total_played_frames, target_frames);
     }
-    fo_engine_set_state(e, FO_STATE_SEEKING);
+    /* SEEKING — лише мить усередині критичної секції; після seek одразу
+       повертаємося до попереднього транспортного стану, інакше
+       decode-потік (який вимагає PLAYING) ніколи не відновить роботу. */
+    {
+        int cur = FO_ATOMIC_LOAD_INT(&e->state);
+        int back = (cur == FO_STATE_PAUSED || cur == FO_STATE_ENDED)
+                       ? cur : FO_STATE_PLAYING;
+        /* Якщо движок стояв (STOPPED) — лишаємо STOPPED до fo_play */
+        if (cur == FO_STATE_STOPPED) back = FO_STATE_STOPPED;
+        fo_engine_set_state(e, back);
+    }
     fo_mutex_unlock(&e->mutex);
     return FO_OK;
 }

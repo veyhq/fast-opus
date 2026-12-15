@@ -470,7 +470,15 @@ static fo_status wmm_fill(fo_output *o, int idx) {
     o->wmm_prepared[idx] = 1;
     {
         MMRESULT mr = waveOutWrite(o->wmm_dev, &o->wmm_hdr[idx], sizeof(WAVEHDR));
-        return (mr == MMSYSERR_NOERROR) ? FO_OK : FO_DEVICE_ERROR;
+        if (mr != MMSYSERR_NOERROR) {
+            /* Слот підготовлено, але драйвер відхилив запис: негайно
+               повертаємо його в пул, інакше слот осиротіє назавжди
+               й буферний пул мовчки всихає 4→0. */
+            waveOutUnprepareHeader(o->wmm_dev, &o->wmm_hdr[idx], sizeof(WAVEHDR));
+            o->wmm_prepared[idx] = 0;
+            return FO_DEVICE_ERROR;
+        }
+        return FO_OK;
     }
 }
 

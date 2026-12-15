@@ -335,7 +335,12 @@ int64_t fo_engine_pull_one_packet(fo_engine *e) {
     int64_t granule = -1;
     int64_t plen = fo_demux_next_packet(&e->demux, &e->io, &pkt, &granule);
     if (plen == 0) {
-        if (!FO_ATOMIC_EXCHANGE_INT(&e->eof, 1)) emit_event(e, FO_EVENT_EOF);
+        if (!FO_ATOMIC_EXCHANGE_INT(&e->eof, 1)) {
+            /* Чесний кінець: стан ENDED, щоб хости (і play) не крутилися
+               вічно на тиші; supply після цього лише дозаповнює тишею. */
+            set_state(e, FO_STATE_ENDED);
+            emit_event(e, FO_EVENT_EOF);
+        }
         return 0;
     }
     if (plen < 0) return plen; /* BAD_PACKET/OOM — викликач вирішує retry */
@@ -423,18 +428,23 @@ int64_t fo_engine_supply(void *user, void *dst, size_t frames, fo_pcm_format fmt
     } else {
         got = fo_ring_read(&e->ring, dst, frames);
     }
-    if (got < frames) {
-        /* underflow: дозаповнити тишею (кільце вже віддав got фреймів) */
-        FO_ATOMIC_FETCH_ADD_U64(&e->st_underrun, 1);
-        emit_event(e, FO_EVENT_UNDERRUN);
-        size_t es = (e->cfg.format == FO_PCM_FLOAT) ? sizeof(float) : sizeof(int16_t);
-        memset((uint8_t *)dst + (size_t)got * e->cfg.channels * es, 0,
-               (size_t)(frames - got) * e->cfg.channels * es);
-        got = frames;
+    {
+        uint64_t real_frames = got; /* лише реально прочитані з кільця */
+        if (got < frames) {
+            /* underflow: дозаповнити тишею (кільце вже віддав got фреймів) */
+            FO_ATOMIC_FETCH_ADD_U64(&e->st_underrun, 1);
+            emit_event(e, FO_EVENT_UNDERRUN);
+            size_t es = (e->cfg.format == FO_PCM_FLOAT) ? sizeof(float) : sizeof(int16_t);
+            memset((uint8_t *)dst + (size_t)got * e->cfg.channels * es, 0,
+                   (size_t)(frames - got) * e->cfg.channels * es);
+            got = frames;
+        }
+        FO_ATOMIC_FETCH_ADD_U64(&e->st_frames_out, got);
+        /* Позиція рахує лише реальний PCM: тиша при underrun не рухає
+           час уперед, інакше позиція тікала б швидше за wall-clock. */
+        FO_ATOMIC_FETCH_ADD_U64(&e->total_played_frames, real_frames);
+        return (int64_t)got;
     }
-    FO_ATOMIC_FETCH_ADD_U64(&e->st_frames_out, got);
-    FO_ATOMIC_FETCH_ADD_U64(&e->total_played_frames, got);
-    return (int64_t)got;
 }
 
 /* --------------------------------------------------- фоновий потік декодера */

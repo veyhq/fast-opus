@@ -134,6 +134,57 @@ int main(void) {
         free(io.buf);
     }
 
+    /* --- багато пакетів на одній сторінці (як у реальних файлах: ~100) ---
+       Регресія: демюксер раніше повертав лише перший пакет сторінки й
+       втрачав решту, через що реальний файл помирав із хибним EOF після
+       ~2 с. Сюди потрібна сторінка з багатьма пакетами в одному тілі. */
+    {
+        static uint8_t stream[65536];
+        size_t off = 0;
+        uint8_t head[19]; make_head(head);
+        off += build_page(stream + off, 0x02, 0, 0x777, 0, head, 19, 0);
+        /* сторінка з 40 пакетами по 3 байти кожен: будуємо вручну */
+        {
+            uint8_t *p = stream + off;
+            size_t base = off;
+            p[0]='O'; p[1]='g'; p[2]='g'; p[3]='S'; p[4]=0; p[5]=0;
+            wr64le(p+6, 40*960);
+            wr32le(p+14, 0x777);
+            wr32le(p+18, 1);
+            p[22]=p[23]=p[24]=p[25]=0;
+            p[26]=40;
+            for (int i = 0; i < 40; ++i) { p[27+i]=3; }
+            for (int i = 0; i < 40; ++i) {
+                p[27+40+i*3+0]=(uint8_t)i;
+                p[27+40+i*3+1]=0xAB;
+                p[27+40+i*3+2]=0xCD;
+            }
+            uint32_t crc = ogg_crc_update(0, p, 27);
+            crc = ogg_crc_update(crc, p+27, 40 + 40*3);
+            wr32le(p+22, crc);
+            off = base + 27 + 40 + 40*3;
+        }
+        fo_bytes_io io; memset(&io, 0, sizeof(io));
+        io.data = stream; io.size = off; io.use_src = 0;
+        fo_ogg_demux d; fo_demux_init(&d, NULL);
+        const uint8_t *pkt = NULL;
+        int64_t granule = -1;
+        int64_t n0 = fo_demux_next_packet(&d, &io, &pkt, &granule);
+        CHECK(n0 == 19, "multi-pkt page: head first");
+        int got = 0, content_ok = 1;
+        for (int i = 0; i < 40; ++i) {
+            int64_t n = fo_demux_next_packet(&d, &io, &pkt, &granule);
+            if (n != 3 || !pkt) { content_ok = 0; break; }
+            if (pkt[0] != (uint8_t)i || pkt[1] != 0xAB || pkt[2] != 0xCD) content_ok = 0;
+            got++;
+        }
+        CHECK(got == 40 && content_ok, "multi-pkt page: all 40 packets delivered in order");
+        CHECK(granule == 40*960, "multi-pkt page: last granule");
+        CHECK(fo_demux_next_packet(&d, &io, &pkt, &granule) == 0, "multi-pkt page: EOF after");
+        fo_demux_free(&d);
+        free(io.buf);
+    }
+
     if (failures) { fprintf(stderr, "%d failures\n", failures); return 1; }
     printf("test_ogg: OK\n");
     return 0;

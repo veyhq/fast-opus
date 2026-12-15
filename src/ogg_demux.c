@@ -200,6 +200,42 @@ int64_t fo_demux_next_packet(fo_ogg_demux *d, fo_bytes_io *io,
     *out_packet = NULL;
     if (out_granule) *out_granule = -1;
 
+    /* 0) Продовжити активну сторінку: сегменти, ще не видані пакетами.
+       Раніше тут повертався лише перший пакет сторінки, решта втрачалася —
+       на файлі зі 100 пакетами/сторінку це давало хибний EOF після ~107. */
+    if (d->page_active) {
+        const uint8_t *body = io->buf;
+        while (d->seg_index < d->seg_n) {
+            uint8_t slen = d->segtab[d->seg_index];
+            size_t off = d->seg_off;
+            if (slen < 255) {
+                fo_status st = pkt_append(d, body + off, slen);
+                if (st != FO_OK) return st;
+                d->seg_index++;
+                d->seg_off += slen;
+                if (d->seg_index >= d->seg_n) d->page_active = 0;
+                if (d->pkt_len == 0) continue; /* порожній пакет пропускаємо */
+                *out_packet = d->pkt;
+                d->last_granule = (uint64_t)d->page_granule;
+                d->last_granule_valid = 1;
+                if (out_granule)
+                    *out_granule = (d->seg_index >= d->seg_n) ? d->page_granule : -1;
+                int64_t plen = (int64_t)d->pkt_len;
+                d->pkt_len = 0;
+                return plen;
+            }
+            fo_status st = pkt_append(d, body + off, 255);
+            if (st != FO_OK) return st;
+            d->seg_index++;
+            d->seg_off += 255;
+            if (d->seg_index >= d->seg_n) {
+                d->page_active = 0;
+                break; /* пакет продовжиться наступною сторінкою */
+            }
+        }
+        if (d->page_active) d->page_active = 0; /* всі сегменти по 255 */
+    }
+
     for (;;) {
         if (d->resync) {
             if (!find_capture(io)) return 0; /* EOF */
@@ -245,6 +281,7 @@ int64_t fo_demux_next_packet(fo_ogg_demux *d, fo_bytes_io *io,
             crc = ogg_crc_update(crc, io->buf, body_len);
             if (crc != crc_stored) {
                 d->resync = 1;
+                d->page_active = 0;
                 d->pkt_len = 0; /* частковий пакет цієї сторінки недостовірний */
                 continue;
             }
@@ -263,28 +300,41 @@ int64_t fo_demux_next_packet(fo_ogg_demux *d, fo_bytes_io *io,
         if (!is_continuation) d->pkt_len = 0; /* пакет не продовжується */
         d->pkt_continued = is_continuation;
 
-        const uint8_t *body = io->buf;
-        size_t off = 0;
-        for (i = 0; i < nseg; ++i) {
-            uint8_t slen = segtab[i];
-            if (slen < 255) {
-                /* кінець пакета на цьому сегменті */
-                fo_status st = pkt_append(d, body + off, slen);
-                if (st != FO_OK) return st;
-                off += slen;
-                if (d->pkt_len == 0) continue; /* порожній пакет пропускаємо */
-                *out_packet = d->pkt;
-                d->last_granule = (uint64_t)page_granule;
-                d->last_granule_valid = 1;
-                if (out_granule)
-                    *out_granule = (i == nseg - 1) ? page_granule : -1;
-                int64_t plen = (int64_t)d->pkt_len;
-                d->pkt_len = 0;
-                return plen;
-            } else {
+        /* Зберегти сторінку як активну: пакети видаються по одному з
+           наступних викликів через крок 0 вище, тіло вже в io->buf. */
+        memcpy(d->segtab, segtab, (size_t)nseg);
+        d->seg_n = nseg;
+        d->seg_index = 0;
+        d->seg_off = 0;
+        d->page_granule = page_granule;
+        d->page_active = (nseg > 0);
+        /* і одразу обслужити цю ж сторінку (той самий код, що й крок 0) */
+        {
+            const uint8_t *body = io->buf;
+            while (d->page_active && d->seg_index < d->seg_n) {
+                uint8_t slen = d->segtab[d->seg_index];
+                size_t off = d->seg_off;
+                if (slen < 255) {
+                    fo_status st = pkt_append(d, body + off, slen);
+                    if (st != FO_OK) return st;
+                    d->seg_index++;
+                    d->seg_off += slen;
+                    if (d->seg_index >= d->seg_n) d->page_active = 0;
+                    if (d->pkt_len == 0) continue;
+                    *out_packet = d->pkt;
+                    d->last_granule = (uint64_t)page_granule;
+                    d->last_granule_valid = 1;
+                    if (out_granule)
+                        *out_granule = (d->seg_index >= d->seg_n) ? page_granule : -1;
+                    int64_t plen = (int64_t)d->pkt_len;
+                    d->pkt_len = 0;
+                    return plen;
+                }
                 fo_status st = pkt_append(d, body + off, 255);
                 if (st != FO_OK) return st;
-                off += 255;
+                d->seg_index++;
+                d->seg_off += 255;
+                if (d->seg_index >= d->seg_n) d->page_active = 0;
             }
         }
         /* усі сегменти по 255 — пакет продовжиться наступною сторінкою */
@@ -322,7 +372,11 @@ double fo_demux_scan_duration(fo_bytes_io *io,
         if (!io_seek(io, (int64_t)io->pos - 4)) break;
         page_start = (int64_t)io->pos;
         if (!io_read(io, hdr, 27)) break;
-        if (memcmp(hdr, "OggS", 4) != 0 || hdr[4] != 0) continue;
+        if (memcmp(hdr, "OggS", 4) != 0 || hdr[4] != 0) {
+            /* Відкотитися, щоб не пропустити OggS всередині цих 27 байтів */
+            if (!io_seek(io, (int64_t)io->pos - 27)) break;
+            continue;
+        }
         int nseg = hdr[26];
         uint8_t segtab[255];
         if (nseg > 0 && !io_read(io, segtab, (size_t)nseg)) break;
