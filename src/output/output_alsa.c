@@ -98,7 +98,9 @@ static fo_status alsa_stop(fo_output *o) {
 }
 static void alsa_close(fo_output *o) {
     if (!o) return;
-    if (o->pcm) snd_pcm_close(o->pcm);
+    o->stop_req = 1;
+    fo_thread_join(&o->thread);
+    if (o->pcm) { snd_pcm_drop(o->pcm); snd_pcm_close(o->pcm); }
     free(o);
 }
 static int64_t alsa_write(fo_output *o, const void *data, size_t frames) {

@@ -41,6 +41,62 @@ fo_status fo_push_opus_packet(void *engine_handle,
     return (fo_status)fo_engine_push_packet_internal(e, data, len);
 }
 
+/*
+ * PLC-шлях: той самий upmix, об'єм і fade, що й decode_and_enqueue.
+ * PLC-синтез із libopus не гарантує гладких стиків; лінійний fade-out до
+ * нуля на останніх 5 мс кадру прибирає клацання при втраті пакетів.
+ */
+static void apply_volume_pcm(fo_engine *e, void *data, fo_pcm_format fmt,
+                             uint32_t channels, size_t frames)
+{
+    int vol = FO_ATOMIC_LOAD_INT(&e->volume_q15);
+    if (vol == 32768 || frames == 0) return;
+    {
+        float g = (float)vol / 32768.0f;
+        size_t total = frames * channels;
+        size_t i;
+        if (fmt == FO_PCM_FLOAT) {
+            float *p = (float *)data;
+            for (i = 0; i < total; ++i) p[i] *= g;
+        } else {
+            int16_t *p = (int16_t *)data;
+            for (i = 0; i < total; ++i) {
+                int v = (int)p[i] * vol / 32768;
+                if (v > 32767) v = 32767;
+                if (v < -32768) v = -32768;
+                p[i] = (int16_t)v;
+            }
+        }
+    }
+}
+
+static void apply_fade_out(void *data, fo_pcm_format fmt, uint32_t channels,
+                           size_t frames, size_t fade_frames)
+{
+    size_t i, start;
+    if (fade_frames == 0 || frames == 0) return;
+    if (fade_frames > frames) fade_frames = frames;
+    start = frames - fade_frames;
+    if (fmt == FO_PCM_FLOAT) {
+        float *p = (float *)data;
+        for (i = start; i < frames; ++i) {
+            float g = 1.0f - (float)(i - start) / (float)fade_frames;
+            uint32_t c;
+            for (c = 0; c < channels; ++c) p[i * channels + c] *= g;
+        }
+    } else {
+        int16_t *p = (int16_t *)data;
+        for (i = start; i < frames; ++i) {
+            int g_q15 = 32768 - (int)(((uint64_t)(i - start) * 32768u) / fade_frames);
+            uint32_t c;
+            for (c = 0; c < channels; ++c) {
+                int v = (int)p[i * channels + c] * g_q15 / 32768;
+                p[i * channels + c] = (int16_t)v;
+            }
+        }
+    }
+}
+
 fo_status fo_decode_plc(void *engine_handle, uint32_t frame_size) {
     fo_engine *e = cast(engine_handle);
     if (!e) return FO_INVALID_ARG;
@@ -51,15 +107,21 @@ fo_status fo_decode_plc(void *engine_handle, uint32_t frame_size) {
     int64_t n = fo_decoder_plc(&e->decoder, dec_out, frame_size, dec_fmt);
     if (n < 0) return (fo_status)n;
     FO_ATOMIC_FETCH_ADD_U64(&e->st_plc, (uint64_t)n);
+    apply_volume_pcm(e, dec_out, dec_fmt, e->stream_channels, (size_t)n);
+    apply_fade_out(dec_out, dec_fmt, e->work_channels > 0 ? e->stream_channels : e->cfg.channels,
+                   (size_t)n, 240 /* 5 мс */);
     if (e->cfg.target_sample_rate != 48000) {
+        /* upmix через тимчасовий буфер движка (той самий, що decode_and_enqueue) */
+        fo_engine_upmix_block(e, dec_out, dec_fmt, (size_t)n, e->ring_work);
         int64_t produced = fo_resampler_process(
-            &e->resampler, dec_out, (size_t)n, dec_fmt,
-            e->resample_out, e->resample_out_cap_frames, e->cfg.format);
+            &e->resampler, e->ring_work, (size_t)n, dec_fmt,
+            e->ring_work_resample_buf, e->ring_work_resample_cap_frames, e->cfg.format);
         if (produced < 0) return (fo_status)produced;
-        uint64_t w = fo_ring_write(&e->ring, e->resample_out, (uint64_t)produced);
+        uint64_t w = fo_ring_write(&e->ring, e->ring_work_resample_buf, (uint64_t)produced);
         (void)w;
     } else {
-        uint64_t w = fo_ring_write(&e->ring, dec_out, (uint64_t)n);
+        fo_engine_upmix_block(e, dec_out, dec_fmt, (size_t)n, e->ring_work);
+        uint64_t w = fo_ring_write(&e->ring, e->ring_work, (uint64_t)n);
         (void)w;
     }
     return FO_OK;
@@ -70,12 +132,14 @@ int64_t fo_read_pcm(void *engine_handle, void *data, size_t max_frames) {
     if (!e) return FO_INVALID_ARG;
     if ((e->cfg.flags & FO_FLAG_DECODE_THREAD) == 0 && !FO_ATOMIC_LOAD_INT(&e->eof) && e->opened) {
         int guard = 0;
+        fo_mutex_lock(&e->mutex);
         while (fo_ring_available_write(&e->ring) > 0 && guard++ < 64) {
             int64_t r = fo_engine_pull_one_packet(e);
             if (r == 0) break;
             if (r == FO_BAD_PACKET) continue;
             if (r < 0) break;
         }
+        fo_mutex_unlock(&e->mutex);
     }
     if (!data) return (int64_t)fo_ring_available_read(&e->ring);
     uint64_t got = fo_ring_read(&e->ring, data, max_frames);
@@ -155,9 +219,20 @@ fo_status fo_close_source(void *engine_handle) {
     if (!e) return FO_INVALID_ARG;
     if (e->io.use_src && e->io.src.close) {
         e->io.src.close(e->io.src.user);
+        uint8_t *saved_buf = e->io.buf;
+        size_t saved_cap = e->io.buf_cap;
+        fo_allocator saved_alloc = e->io.alloc;
         memset(&e->io, 0, sizeof(e->io));
+        e->io.buf = saved_buf;
+        e->io.buf_cap = saved_cap;
+        e->io.alloc = saved_alloc;
     }
-    if (e->file_buf) { free(e->file_buf); e->file_buf = NULL; }
+    if (e->file_buf) {
+        if (e->alloc.free) e->alloc.free(e->file_buf, e->alloc.user);
+        else free(e->file_buf);
+        e->file_buf = NULL;
+        e->file_size = 0;
+    }
     e->opened = 0;
     return FO_OK;
 }
@@ -254,21 +329,17 @@ fo_status fo_seek_seconds(void *engine_handle, double seconds) {
     if (e->decoder_ready) fo_decoder_reset(&e->decoder);
     if (e->resampler_ready) fo_resampler_reset(&e->resampler);
     fo_ring_clear(&e->ring);
-    /* ЗБЕРІГАЄМО OpusHead: fo_demux_init скидає have_head, і pull-логіка
+    /* ЗБЕРІГАЄМО OpusHead: reset скидає have_head, і pull-логіка
        без нього відкидає кожен аудіопакет («декодер не готовий») до EOF.
        Декодер уже існує і скинутий reset'ом — head йому не потрібен,
-       але демексер мусить знати, що потік уже ідентифіковано. */
+       але демексер мусить знати, що потік уже ідентифіковано. Буфер пакета
+       зберігає fo_demux_reset; явно лишаємо лише head-прапори. */
     {
         int saved_have_head = e->demux.have_head;
         fo_opus_head_info saved_head = e->demux.head;
-        uint8_t *saved_pkt = e->demux.pkt;
-        size_t saved_cap = e->demux.pkt_cap;
-        fo_demux_init(&e->demux);
+        fo_demux_reset(&e->demux, &e->alloc);
         e->demux.have_head = saved_have_head;
         e->demux.head = saved_head;
-        e->demux.pkt = saved_pkt;
-        e->demux.pkt_cap = saved_cap;
-        e->demux.pkt_len = 0;
     }
 
     if (e->io.use_src) {

@@ -39,7 +39,7 @@ int main(void) {
     if (plen <= 0) return 1;
 
     fo_decoder dec;
-    CHECK(fo_decoder_init(&dec, 2) == FO_OK, "decoder init");
+    CHECK(fo_decoder_init(&dec, 2, NULL) == FO_OK, "decoder init");
 
     float out[5760 * 2];
     int64_t n = fo_decoder_decode(&dec, pkt, (size_t)plen, out, 5760, FO_PCM_FLOAT, 0);

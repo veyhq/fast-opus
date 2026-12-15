@@ -47,6 +47,20 @@ static size_t build_page(uint8_t *out, uint8_t type, int64_t granule, uint32_t s
     return 27+nseg+pkt_len;
 }
 
+/* обліковий алокатор: рахує живі алокації движка */
+static long g_alloc_live = 0;
+static void *acct_alloc(size_t n, void *u) {
+    void *p = malloc(n ? n : 1);
+    if (p) { long *c = (long *)u; *c += 1; }
+    (void)u;
+    return p;
+}
+static void acct_free(void *p, void *u) {
+    if (!p) return;
+    { long *c = (long *)u; *c -= 1; }
+    free(p);
+}
+
 int main(void) {
     /* --- зібрати стрім: OpusHead, OpusTags, 10 пакетів по 20 мс --- */
     int err = OPUS_OK;
@@ -121,6 +135,94 @@ int main(void) {
         uint8_t bad[3] = {0xFF, 0xFF, 0xFF};
         CHECK(fo_push_opus_packet(eng, bad, 3) == FO_BAD_PACKET, "bad packet code");
         fo_destroy(eng);
+    }
+
+    /* --- кастомний алокатор: власні буфери движка балансуються до нуля --- */
+    {
+        long live0 = g_alloc_live;
+        fo_config cfg; memset(&cfg,0,sizeof(cfg));
+        cfg.channels = 2; cfg.format = FO_PCM_FLOAT; cfg.target_sample_rate = 44100;
+        cfg.allocator.alloc = acct_alloc;
+        cfg.allocator.free = acct_free;
+        cfg.allocator.user = &g_alloc_live;
+        void *eng = NULL;
+        CHECK(fo_create(&eng, &cfg) == FO_OK && eng, "create with counting allocator");
+        CHECK(fo_open_memory(eng, stream, off) == FO_OK, "open with counting allocator");
+        (void)fo_read_pcm(eng, NULL, 0);
+        /* push OpusHead щоб ініціалізувати decoder/resampler через алокатор */
+        {
+            uint8_t h2[19]; memset(h2,0,sizeof(h2));
+            memcpy(h2,"OpusHead",8); h2[8]=1; h2[9]=2; wr32le(h2+12,48000);
+            (void)fo_push_opus_packet(eng, h2, 19);
+        }
+        fo_destroy(eng);
+        /* libopus власні алокації malloc'ом не входять у рахунок; усі
+           власні буфери движка (ring, resample, decoder scratched, demux,
+           io.buf) мусять звільнитись через алокатор — баланс повертається. */
+        CHECK(g_alloc_live == live0, "allocator balance returns to baseline after destroy");
+    }
+
+    /* --- double open: друге відкриття на тому самому движку не висить --- */
+    {
+        fo_config cfg; memset(&cfg,0,sizeof(cfg));
+        cfg.channels = 2; cfg.format = FO_PCM_S16; cfg.target_sample_rate = 48000;
+        void *eng = NULL;
+        CHECK(fo_create(&eng, &cfg) == FO_OK, "create double-open");
+        CHECK(fo_open_memory(eng, stream, off) == FO_OK, "open #1");
+        CHECK(fo_open_memory(eng, stream, off) == FO_OK, "open #2 replaces source");
+        float dummy[4]; (void)dummy;
+        int16_t pcm[1920];
+        int64_t n = fo_read_pcm(eng, pcm, 1920);
+        CHECK(n > 0, "pcm after double open");
+        fo_destroy(eng);
+    }
+
+    /* --- mono-потік на стерео-пристрій: upmix дублює канал (L==R) --- */
+    {
+        /* енкодимо mono 440 Гц, open у stereo движок, читаємо stereo PCM
+           і перевіряємо L==R на кожному фреймі (або близько, у межах dither
+           при s16-конверсії; тут float — має бути точно рівним). */
+        int e2 = OPUS_OK;
+        OpusEncoder *menc = opus_encoder_create(48000, 1, OPUS_APPLICATION_AUDIO, &e2);
+        CHECK(menc != NULL, "mono encoder");
+        if (menc) {
+            opus_encoder_ctl(menc, OPUS_SET_BITRATE(32000));
+            float mframe[960];
+            for (int i = 0; i < 960; ++i)
+                mframe[i] = 0.4f * sinf(2.0f*(float)M_PI*440.0f*(float)i/48000.0f);
+            uint8_t mstream[16384]; size_t moff = 0;
+            uint8_t mhead[19]; memset(mhead,0,sizeof(mhead));
+            memcpy(mhead,"OpusHead",8); mhead[8]=1; mhead[9]=1; wr32le(mhead+12,48000);
+            moff += build_page(mstream+moff, 0x02, 0, 0x77, 0, mhead, 19);
+            for (int p = 0; p < 5; ++p) {
+                uint8_t pkt[4096];
+                int plen = opus_encode_float(menc, mframe, 960, pkt, (opus_int32)sizeof(pkt));
+                CHECK(plen > 0, "mono encode");
+                if (plen <= 0) break;
+                moff += build_page(mstream+moff, 0x00, (int64_t)(p+1)*960, 0x77, (uint32_t)(1+p), pkt, (size_t)plen);
+            }
+            opus_encoder_destroy(menc);
+
+            fo_config cfg; memset(&cfg,0,sizeof(cfg));
+            cfg.channels = 2; cfg.format = FO_PCM_FLOAT; cfg.target_sample_rate = 48000;
+            void *eng = NULL;
+            CHECK(fo_create(&eng, &cfg) == FO_OK, "mono->stereo create");
+            CHECK(fo_open_memory(eng, mstream, moff) == FO_OK, "mono open");
+            float buf[960*2];
+            int64_t got = fo_read_pcm(eng, buf, 960);
+            CHECK(got == 960, "mono->stereo full frame");
+            if (got == 960) {
+                int equal = 1;
+                double energy = 0;
+                for (int i = 0; i < 960; ++i) {
+                    if (buf[2*i] != buf[2*i+1]) { equal = 0; break; }
+                    energy += (double)buf[2*i]*(double)buf[2*i];
+                }
+                CHECK(equal, "mono upmix L==R exactly");
+                CHECK(energy > 1.0, "mono upmix signal present");
+            }
+            fo_destroy(eng);
+        }
     }
 
     /* --- безпечність на NULL --- */

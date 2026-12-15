@@ -21,6 +21,7 @@ typedef struct fo_bytes_io {
     size_t         pos;      /* абсолютна позиція у джерелі */
     fo_source      src;      /* callback-джерело (якщо io == memory/file wrapper) */
     int            use_src;  /* 1 — читати через src, 0 — з пам'яті */
+    fo_allocator   alloc;    /* ефективний алокатор (buf і pkt демюксера) */
     uint8_t       *buf;      /* власний буфер під сторінки/пакети */
     size_t         buf_cap;
 } fo_bytes_io;
@@ -39,6 +40,7 @@ fo_status fo_opus_head_parse(const uint8_t *pkt, size_t len, fo_opus_head_info *
 
 /* --------------------------------------------------------------- стан */
 typedef struct fo_ogg_demux {
+    fo_allocator alloc;   /* ефективний алокатор (pkt-аккумулятор) */
     /* потокова машина сторінок */
     uint64_t serial;
     uint32_t seq;         /* очікуваний номер сторінки */
@@ -61,8 +63,14 @@ typedef struct fo_ogg_demux {
     int      last_granule_valid;
 } fo_ogg_demux;
 
-void fo_demux_init(fo_ogg_demux *d);
-void fo_demux_free(fo_ogg_demux *d, const fo_allocator *alloc);
+/* Повна ініціалізація: стан обнуляється цілком (pkt=NULL, pkt_cap=0).
+   Безпечна на НЕініціалізованому об'єкті (напр. стековому в тестах). */
+void fo_demux_init(fo_ogg_demux *d, const fo_allocator *alloc);
+/* М'який reset використовуваного стані: скидає потокову машину, але
+   ЗБЕРІГАЄ буфер пакета (pkt/pkt_cap) для перевикористання. Вимагати
+   об'єкта, що вже пройшов fo_demux_init (інакше рівноцінний init). */
+void fo_demux_reset(fo_ogg_demux *d, const fo_allocator *alloc);
+void fo_demux_free(fo_ogg_demux *d);
 
 /*
  * Прочитати наступний повний пакет із джерела.

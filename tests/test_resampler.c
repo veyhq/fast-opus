@@ -32,7 +32,7 @@ int main(void) {
     /* паспортний: 48k -> 48k копіює без змін у float */
     {
         fo_resampler r;
-        CHECK(fo_resampler_init(&r, 48000, 48000, 1, FO_RESAMPLE_FAST) == FO_OK, "passthrough init");
+        CHECK(fo_resampler_init(&r, 48000, 48000, 1, FO_RESAMPLE_FAST, NULL) == FO_OK, "passthrough init");
         float in[4] = {0.1f, -0.2f, 0.3f, 0.0f};
         float out[4] = {0};
         CHECK(fo_resampler_process(&r, in, 4, FO_PCM_FLOAT, out, 4, FO_PCM_FLOAT) == 4, "passthrough count");
@@ -43,7 +43,7 @@ int main(void) {
     /* 48k -> 44.1k: кількість виходів ≈ in * 44100/48000 */
     {
         fo_resampler r;
-        CHECK(fo_resampler_init(&r, 48000, 44100, 1, FO_RESAMPLE_HQ) == FO_OK, "hq init");
+        CHECK(fo_resampler_init(&r, 48000, 44100, 1, FO_RESAMPLE_HQ, NULL) == FO_OK, "hq init");
         enum { N = 4800 };
         float *in = (float *)malloc(N * sizeof(float));
         float *out = (float *)malloc(N * sizeof(float));
@@ -63,7 +63,7 @@ int main(void) {
     /* float -> s16 з dither: тиша не стає кліпом */
     {
         fo_resampler r;
-        CHECK(fo_resampler_init(&r, 48000, 48000, 1, FO_RESAMPLE_HQ) == FO_OK, "dither init");
+        CHECK(fo_resampler_init(&r, 48000, 48000, 1, FO_RESAMPLE_HQ, NULL) == FO_OK, "dither init");
         float in[64]; memset(in, 0, sizeof(in));
         int16_t out[64];
         int64_t n = fo_resampler_process(&r, in, 64, FO_PCM_FLOAT, out, 64, FO_PCM_S16);

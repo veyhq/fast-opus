@@ -94,7 +94,7 @@ int main(void) {
 
         fo_bytes_io io; memset(&io, 0, sizeof(io));
         io.data = stream; io.size = off; io.use_src = 0;
-        fo_ogg_demux d; fo_demux_init(&d);
+        fo_ogg_demux d; fo_demux_init(&d, NULL);
 
         const uint8_t *pkt = NULL;
         int64_t granule = -1;
@@ -114,7 +114,7 @@ int main(void) {
         int64_t n4 = fo_demux_next_packet(&d, &io, &pkt, &granule);
         CHECK(n4 == 0, "EOF after last page");
 
-        fo_demux_free(&d, NULL);
+        fo_demux_free(&d);
         free(io.buf);
     }
 
@@ -126,11 +126,11 @@ int main(void) {
         size_t off = 9 + build_page(stream + 9, 0x02, 0, 0x99, 0, head, 19, 0);
         fo_bytes_io io; memset(&io, 0, sizeof(io));
         io.data = stream; io.size = off;
-        fo_ogg_demux d; fo_demux_init(&d);
+        fo_ogg_demux d; fo_demux_init(&d, NULL);
         const uint8_t *pkt = NULL;
         int64_t n = fo_demux_next_packet(&d, &io, &pkt, NULL);
         CHECK(n == 19 && pkt && memcmp(pkt, "OpusHead", 8) == 0, "resync skips garbage");
-        fo_demux_free(&d, NULL);
+        fo_demux_free(&d);
         free(io.buf);
     }
 

@@ -18,6 +18,7 @@ typedef struct fo_resampler {
     uint32_t out_rate;
     uint32_t channels;
     fo_resample_quality quality;
+    fo_allocator alloc; /* ефективний алокатор движка */
 
     /* коефіцієнти фільтра: phases * taps на один канал */
     float   *kernel;    /* [phases][taps] */
@@ -31,7 +32,8 @@ typedef struct fo_resampler {
 } fo_resampler;
 
 fo_status fo_resampler_init(fo_resampler *r, uint32_t in_rate, uint32_t out_rate,
-                            uint32_t channels, fo_resample_quality q);
+                            uint32_t channels, fo_resample_quality q,
+                            const fo_allocator *alloc);
 void      fo_resampler_deinit(fo_resampler *r);
 void      fo_resampler_reset(fo_resampler *r);
 

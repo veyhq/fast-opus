@@ -117,11 +117,9 @@ static int render_thread_fn(void *arg) {
     o->task = AvSetMmThreadCharacteristicsW(L"Pro Audio", NULL);
     if (!o->task) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
-    HRESULT hr = o->client->lpVtbl->Start(o->client);
-    if (FAILED(hr)) {
-        if (o->task) AvRevertMmThreadCharacteristics(o->task);
-        return (int)hr;
-    }
+    /* IAudioClient::Start викликає лише wasapi_start (головний потік);
+       тут потік лише рендерить. */
+    HRESULT hr = S_OK;
 
     while (!o->stop_req) {
         DWORD wait = WaitForSingleObject(o->event, 200);
@@ -163,9 +161,17 @@ static int render_thread_fn(void *arg) {
 
 static fo_status wasapi_start(fo_output *o) {
     if (!o) return FO_INVALID_ARG;
+    if (o->running) return FO_OK;
+    HRESULT hr = o->client->lpVtbl->Start(o->client);
+    if (FAILED(hr)) return FO_DEVICE_ERROR;
     o->stop_req = 0;
     o->running = 1;
-    return fo_thread_start(&o->thread, render_thread_fn, o, 1);
+    fo_status st = fo_thread_start(&o->thread, render_thread_fn, o, 1);
+    if (st != FO_OK) {
+        o->client->lpVtbl->Stop(o->client);
+        o->running = 0;
+    }
+    return st;
 }
 
 static fo_status wasapi_stop(fo_output *o) {
@@ -179,7 +185,9 @@ static fo_status wasapi_stop(fo_output *o) {
 
 static void wasapi_close(fo_output *o) {
     if (!o) return;
-    if (o->running) wasapi_stop(o);
+    if (o->running) {
+        wasapi_stop(o);
+    }
     if (o->render) com_release((IUnknown *)o->render);
     if (o->client) com_release((IUnknown *)o->client);
     if (o->device) com_release((IUnknown *)o->device);

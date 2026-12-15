@@ -117,6 +117,7 @@ static fo_status ca_stop(fo_output *o) {
 }
 static void ca_close(fo_output *o) {
     if (!o) return;
+    AudioOutputUnitStop(o->unit);
     AudioUnitUninitialize(o->unit);
     AudioComponentInstanceDispose(o->unit);
     free(o);

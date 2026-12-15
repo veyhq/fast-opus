@@ -8,17 +8,24 @@
 
 #define FO_MAX_FRAME_48K 5760 /* 120 ms при 48 кГц */
 
-fo_status fo_decoder_init(fo_decoder *d, uint32_t channels) {
+static void *dec_alloc(const fo_allocator *a, size_t n) {
+    if (a && a->alloc) return a->alloc(n, a->user);
+    return malloc(n);
+}
+
+fo_status fo_decoder_init(fo_decoder *d, uint32_t channels,
+                          const fo_allocator *alloc) {
     if (!d || (channels != 1 && channels != 2)) return FO_INVALID_ARG;
     memset(d, 0, sizeof(*d));
+    if (alloc) d->alloc = *alloc;
     d->channels = channels;
     int err = OPUS_OK;
     d->dec = opus_decoder_create(48000, (int)channels, &err);
     if (!d->dec || err != OPUS_OK) return FO_UNSUPPORTED;
     d->pcm_f32_cap = FO_MAX_FRAME_48K * 2;
-    d->pcm_f32 = (float *)malloc(d->pcm_f32_cap * sizeof(float));
+    d->pcm_f32 = (float *)dec_alloc(&d->alloc, d->pcm_f32_cap * sizeof(float));
     d->pcm_s16_cap = FO_MAX_FRAME_48K * 2;
-    d->pcm_s16 = (int16_t *)malloc(d->pcm_s16_cap * sizeof(int16_t));
+    d->pcm_s16 = (int16_t *)dec_alloc(&d->alloc, d->pcm_s16_cap * sizeof(int16_t));
     if (!d->pcm_f32 || !d->pcm_s16) {
         fo_decoder_deinit(d);
         return FO_OOM;
@@ -27,10 +34,19 @@ fo_status fo_decoder_init(fo_decoder *d, uint32_t channels) {
 }
 
 void fo_decoder_deinit(fo_decoder *d) {
+    fo_allocator a;
     if (!d) return;
+    memset(&a, 0, sizeof(a));
+    a = d->alloc;
     if (d->dec) opus_decoder_destroy(d->dec);
-    free(d->pcm_f32);
-    free(d->pcm_s16);
+    if (d->pcm_f32) {
+        if (a.alloc && a.free) a.free(d->pcm_f32, a.user);
+        else free(d->pcm_f32);
+    }
+    if (d->pcm_s16) {
+        if (a.alloc && a.free) a.free(d->pcm_s16, a.user);
+        else free(d->pcm_s16);
+    }
     memset(d, 0, sizeof(*d));
 }
 
@@ -40,14 +56,19 @@ fo_status fo_decoder_set_gain_db(fo_decoder *d, float db) {
     float q = db * 256.0f;
     if (q > 32767.0f) q = 32767.0f;
     if (q < -32768.0f) q = -32768.0f;
-    int rc = opus_decoder_ctl(d->dec, OPUS_SET_GAIN((int16_t)q));
-    return (rc == OPUS_OK) ? FO_OK : FO_UNSUPPORTED;
+    int16_t q78 = (int16_t)q;
+    int rc = opus_decoder_ctl(d->dec, OPUS_SET_GAIN(q78));
+    if (rc != OPUS_OK) return FO_UNSUPPORTED;
+    d->gain_q78 = q78;
+    return FO_OK;
 }
 
 fo_status fo_decoder_set_gain_q78(fo_decoder *d, int16_t q78) {
     if (!d || !d->dec) return FO_INVALID_ARG;
     int rc = opus_decoder_ctl(d->dec, OPUS_SET_GAIN(q78));
-    return (rc == OPUS_OK) ? FO_OK : FO_UNSUPPORTED;
+    if (rc != OPUS_OK) return FO_UNSUPPORTED;
+    d->gain_q78 = q78;
+    return FO_OK;
 }
 
 static int64_t decode_common(fo_decoder *d, const uint8_t *pkt, size_t len,
@@ -97,6 +118,9 @@ int64_t fo_decoder_plc(fo_decoder *d, void *out, size_t frame_size,
 
 void fo_decoder_reset(fo_decoder *d) {
     /* libopus 1.5.2 не має opus_decoder_reset() — скидання стану
-       виконується CTL OPUS_RESET_STATE (opus_defines.h:693). */
-    if (d && d->dec) opus_decoder_ctl(d->dec, OPUS_RESET_STATE);
+       виконується CTL OPUS_RESET_STATE (opus_defines.h:693).
+       RESET_STATE також скидає gain до 0, тому відновлюємо збережений. */
+    if (!d || !d->dec) return;
+    opus_decoder_ctl(d->dec, OPUS_RESET_STATE);
+    if (d->gain_q78 != 0) opus_decoder_ctl(d->dec, OPUS_SET_GAIN(d->gain_q78));
 }

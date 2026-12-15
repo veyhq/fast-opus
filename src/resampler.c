@@ -17,6 +17,16 @@
 #define M_PI 3.14159265358979323846
 #endif
 
+static void *res_alloc(const fo_allocator *a, size_t n) {
+    if (a && a->alloc) return a->alloc(n, a->user);
+    return malloc(n);
+}
+static void res_free(const fo_allocator *a, void *p) {
+    if (!p) return;
+    if (a && a->alloc && a->free) a->free(p, a->user);
+    else free(p);
+}
+
 static float bessel_i0(float x) {
     /* Апроксимація I0 для вікон Kaiser (точність достатня для аудіо). */
     float y = x * x / 4.0f;
@@ -40,11 +50,13 @@ static float rng_bipolar(dither_rng *r) {
 }
 
 fo_status fo_resampler_init(fo_resampler *r, uint32_t in_rate, uint32_t out_rate,
-                            uint32_t channels, fo_resample_quality q)
+                            uint32_t channels, fo_resample_quality q,
+                            const fo_allocator *alloc)
 {
     if (!r || in_rate == 0 || out_rate == 0 || (channels != 1 && channels != 2))
         return FO_INVALID_ARG;
     memset(r, 0, sizeof(*r));
+    if (alloc) r->alloc = *alloc;
     r->in_rate = in_rate;
     r->out_rate = out_rate;
     r->channels = channels;
@@ -54,8 +66,11 @@ fo_status fo_resampler_init(fo_resampler *r, uint32_t in_rate, uint32_t out_rate
         /* паспортне копіювання, ядро/історія не потрібні */
         r->kernel = NULL;
         r->hist_frames = 64;
-        r->history = (float *)calloc((size_t)r->hist_frames * channels, sizeof(float));
-        return r->history ? FO_OK : FO_OOM;
+        r->history = (float *)res_alloc(&r->alloc,
+                                         (size_t)r->hist_frames * channels * sizeof(float));
+        if (!r->history) return FO_OOM;
+        memset(r->history, 0, (size_t)r->hist_frames * channels * sizeof(float));
+        return FO_OK;
     }
 
     r->phases = (q == FO_RESAMPLE_HQ) ? 32u : 8u;
@@ -63,12 +78,14 @@ fo_status fo_resampler_init(fo_resampler *r, uint32_t in_rate, uint32_t out_rate
     /* історія тримає taps/2 попередніх + 1 наступний фрейм запасу */
     r->hist_frames = (r->taps / 2) + 8;
 
-    r->kernel = (float *)malloc((size_t)r->phases * r->taps * sizeof(float));
-    r->history = (float *)calloc((size_t)r->hist_frames * channels, sizeof(float));
+    r->kernel = (float *)res_alloc(&r->alloc, (size_t)r->phases * r->taps * sizeof(float));
+    r->history = (float *)res_alloc(&r->alloc,
+                                     (size_t)r->hist_frames * channels * sizeof(float));
     if (!r->kernel || !r->history) {
         fo_resampler_deinit(r);
         return FO_OOM;
     }
+    memset(r->history, 0, (size_t)r->hist_frames * channels * sizeof(float));
 
     /* Розрахунок поліфазного windowed-sinc */
     const float beta = 8.0f; /* Kaiser beta: ~85 дБ послаблення образу */
@@ -100,8 +117,12 @@ fo_status fo_resampler_init(fo_resampler *r, uint32_t in_rate, uint32_t out_rate
 }
 
 void fo_resampler_deinit(fo_resampler *r) {
-    free(r->kernel);
-    free(r->history);
+    fo_allocator a;
+    if (!r) return;
+    memset(&a, 0, sizeof(a));
+    a = r->alloc;
+    res_free(&a, r->kernel);
+    res_free(&a, r->history);
     memset(r, 0, sizeof(*r));
 }
 
@@ -141,6 +162,9 @@ int64_t fo_resampler_process(fo_resampler *r,
             size_t i, total = n * ch;
             for (i = 0; i < total; ++i) d[i] = (float)s[i] / 32768.0f;
         }
+        /* pass-through не торкається історії/фази; hist_write тут не рухаємо,
+           бо цю гілку ніколи не чергують із поліфазним шляхом (in==out rate
+           назавжди для життю стану). */
         return (int64_t)n;
     }
 

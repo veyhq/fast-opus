@@ -37,6 +37,8 @@ typedef struct fo_engine {
     int          decoder_ready;
     fo_resampler resampler;
     int          resampler_ready;
+    uint32_t     stream_channels;   /* канальність потоку (OpusHead): 1/2 */
+    uint32_t     work_channels;     /* канальність робочого шляху (resampler+ring) */
 
     /* демультиплексор і джерело */
     fo_ogg_demux demux;
@@ -49,8 +51,13 @@ typedef struct fo_engine {
     /* буфери-черги між декодером і ресемплером */
     float        tmp_f32[5760 * 2];
     int16_t      tmp_s16[5760 * 2];
-    void        *resample_out;   /* cfg.format, до 5760*2 семплів */
+    void        *resample_out;   /* cfg.format, до 5760*2 семплів (legacy/PLC-шлях) */
     size_t       resample_out_cap_frames;
+    /* робочі буфери канального мапінгу: upmix декодера -> ресемплер -> кільце */
+    void        *ring_work;                 /* work_channels, формат dec_fmt */
+    size_t       ring_work_cap_frames;      /* 5760 */
+    void        *ring_work_resample_buf;    /* вихід ресемплера cfg.format */
+    size_t       ring_work_resample_cap_frames;
 
     /* транспорт */
     fo_atomic_int  state;          /* fo_player_state */
@@ -98,6 +105,9 @@ int64_t   fo_engine_pull_one_packet(fo_engine *e);
 /* Декодувати «голий» Opus-пакет (push API) у кільце. FO_OK або код. */
 int64_t   fo_engine_push_packet_internal(fo_engine *e,
                                          const uint8_t *pkt, size_t len);
+/* Канальне мапінгування одного блоку в робочу канальність (mono->stereo тощо). */
+void      fo_engine_upmix_block(fo_engine *e, const void *src_pcm, fo_pcm_format fmt,
+                                size_t frames, void *dst_pcm);
 /* Supply-колбек для потоків рендеру пристроїв: тягне PCM у dst. */
 int64_t   fo_engine_supply(void *user, void *dst, size_t frames, fo_pcm_format fmt);
 /* Фоновий потік декодера (FO_FLAG_DECODE_THREAD). */

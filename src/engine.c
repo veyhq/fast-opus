@@ -85,6 +85,29 @@ fo_status fo_engine_create(fo_engine **out, const fo_config *cfg_in) {
         return FO_OOM;
     }
 
+    /* Робочі буфери upmix/ресемплу: 5760 фреймів достатньо для одного пакета
+       (120 мс). Формат ring_work = dec_fmt, який залежить від cfg; виділяємо
+       за гіршим випадком (cfg.format при 48k s16 або float інакше) — беремо
+       float-розмір щоб покрити обидва: */
+    {
+        size_t work_es = (e->cfg.target_sample_rate == 48000 &&
+                          e->cfg.format == FO_PCM_S16) ? sizeof(int16_t) : sizeof(float);
+        e->ring_work_cap_frames = 5760;
+        e->ring_work = e_alloc(e, e->ring_work_cap_frames * e->cfg.channels * work_es);
+        e->ring_work_resample_cap_frames = (size_t)(5760.0 * ratio) + 8192;
+        e->ring_work_resample_buf = e_alloc(e,
+            e->ring_work_resample_cap_frames * e->cfg.channels *
+            (e->cfg.format == FO_PCM_FLOAT ? sizeof(float) : sizeof(int16_t)));
+        if (!e->ring_work || !e->ring_work_resample_buf) {
+            e_free(e, e->resample_out);
+            e_free(e, e->ring_work);
+            e_free(e, e->ring_work_resample_buf);
+            fo_ring_deinit(&e->ring, &e->alloc);
+            free(e);
+            return FO_OOM;
+        }
+    }
+
     st = fo_mutex_init(&e->mutex);
     if (st != FO_OK) {
         fo_ring_deinit(&e->ring, &e->alloc);
@@ -92,14 +115,18 @@ fo_status fo_engine_create(fo_engine **out, const fo_config *cfg_in) {
         free(e);
         return st;
     }
-    fo_demux_init(&e->demux);
+    fo_demux_init(&e->demux, &e->alloc);
     memset(&e->io, 0, sizeof(e->io));
+    e->io.alloc = e->alloc;
     *out = e;
     return FO_OK;
 }
 
 void fo_engine_destroy(fo_engine *e) {
     if (!e) return;
+    /* М'ютекс на час teardown: supply потік пристрою може ще писати в кільце
+       і читати стан; зупиняємо все під ним, щоб уникнути гонки з free. */
+    fo_mutex_lock(&e->mutex);
     if (e->decode_thread_running) {
         FO_ATOMIC_STORE_INT(&e->stop_request, 1);
         fo_thread_join(&e->decode_thread);
@@ -112,14 +139,20 @@ void fo_engine_destroy(fo_engine *e) {
     }
     if (e->decoder_ready) fo_decoder_deinit(&e->decoder);
     if (e->resampler_ready) fo_resampler_deinit(&e->resampler);
-    fo_demux_free(&e->demux, &e->alloc);
-    free(e->io.buf); e->io.buf = NULL; e->io.buf_cap = 0;
+    fo_demux_free(&e->demux);
+    if (e->io.buf) { e_free(e, e->io.buf); e->io.buf = NULL; e->io.buf_cap = 0; }
     e_free(e, e->file_buf);
     e_free(e, e->resample_out);
+    e_free(e, e->ring_work);
+    e_free(e, e->ring_work_resample_buf);
     fo_ring_deinit(&e->ring, &e->alloc);
     /* закрити callback-джерело якщо власне */
     if (e->io.use_src && e->io.src.close) e->io.src.close(e->io.src.user);
+    fo_mutex_unlock(&e->mutex);
     fo_mutex_deinit(&e->mutex);
+    /* fo_engine виділяється calloc'ом напряму (не через алокатор), тому
+       звільняємо також напряму; алокаторні буфери вище вже звільнені через
+       e_free/fo_ring_deinit своїм алокатором. */
     free(e);
 }
 
@@ -129,19 +162,25 @@ static fo_status ensure_decoder_and_resampler(fo_engine *e,
 {
     if (e->decoder_ready) return FO_OK;
     uint32_t ch = head->channels;
-    fo_status st = fo_decoder_init(&e->decoder, ch);
+    fo_status st = fo_decoder_init(&e->decoder, ch, &e->alloc);
     if (st != FO_OK) return st;
     e->decoder_ready = 1;
-    if (ch != e->cfg.channels) {
-        /* каналність потоку має збігатися з конфігом пристрою:
-           mono->stereo дублювання зробить ресемплер/декодер.
-           Тут просто попереджаємо — движок лишає конфіг хоста. */
-    }
+    e->stream_channels = ch;
+    /* Робоча канальність = cfg.channels (кільце/пристрій). Mono-потік на
+       stereo-пристрій дублюється в upmix_one (decode_and_enqueue), stereo
+       потік на mono-пристрій не даунмікшиться (downmix L+R — окрема задача;
+       тут із stereo береться перший канал через mono-поле, бо das Mono-
+       подача в decode_and_enqueue мапить ч1 тільки для mono-декодера). */
+    e->work_channels = e->cfg.channels;
     if (head->output_gain != 0)
         fo_decoder_set_gain_q78(&e->decoder, head->output_gain);
     st = fo_resampler_init(&e->resampler, 48000, e->cfg.target_sample_rate,
-                           ch, e->cfg.quality);
-    if (st != FO_OK) return st;
+                           e->work_channels, e->cfg.quality, &e->alloc);
+    if (st != FO_OK) {
+        fo_decoder_deinit(&e->decoder);
+        e->decoder_ready = 0;
+        return st;
+    }
     e->resampler_ready = 1;
     return FO_OK;
 }
@@ -150,14 +189,19 @@ fo_status fo_engine_open_memory(fo_engine *e, const uint8_t *data, size_t len) {
     if (!e || !data) return FO_INVALID_ARG;
     uint8_t *saved_buf = e->io.buf;
     size_t saved_cap = e->io.buf_cap;
+    fo_allocator saved_alloc = e->io.alloc;
     memset(&e->io, 0, sizeof(e->io));
     e->io.buf = saved_buf;
     e->io.buf_cap = saved_cap;
+    e->io.alloc = saved_alloc.alloc ? saved_alloc : e->alloc;
     e->io.data = data;
     e->io.size = len;
     e->io.pos = 0;
     e->io.use_src = 0;
-    fo_demux_init(&e->demux);
+    /* Якщо джерело було попереднє callback-джерело — не закриваємо тут:
+       власник (хост) керує ним через fo_close_source/fo_destroy.
+       Reset (не init): буфер пакета перевикористовується між відкриттями. */
+    fo_demux_reset(&e->demux, &e->alloc);
     e->opened = 1;
     FO_ATOMIC_STORE_INT(&e->eof, 0);
     /* скан тривалості за granule без декодування (дешевий, заголовки сторінок) */
@@ -169,12 +213,14 @@ fo_status fo_engine_open_source(fo_engine *e, const fo_source *src) {
     if (!e || !src || !src->read) return FO_INVALID_ARG;
     uint8_t *saved_buf = e->io.buf;
     size_t saved_cap = e->io.buf_cap;
+    fo_allocator saved_alloc = e->io.alloc;
     memset(&e->io, 0, sizeof(e->io));
     e->io.buf = saved_buf;
     e->io.buf_cap = saved_cap;
+    e->io.alloc = saved_alloc.alloc ? saved_alloc : e->alloc;
     e->io.src = *src;
     e->io.use_src = 1;
-    fo_demux_init(&e->demux);
+    fo_demux_reset(&e->demux, &e->alloc);
     e->opened = 1;
     e->own_source = 1;
     FO_ATOMIC_STORE_INT(&e->eof, 0);
@@ -185,6 +231,41 @@ fo_status fo_engine_open_source(fo_engine *e, const fo_source *src) {
 }
 
 /* --------------------------------------------------- декод один пакет у кільце */
+/*
+ * Один PCM-блок у робочій канальності (work_channels), готовий до ресемплера
+ * або кільця. Mono-потік (§) дублюється в stereo (L=R), stereo→mono береться
+ * тільки перший канал. Буфер tmp_* тримає stream_channels семплів/фрейм, тож
+ * out (resample_out або ring-копія) має бути frames*work_channels елементів —
+ * саме стільки виділено в create().
+ */
+void fo_engine_upmix_block(fo_engine *e, const void *src_pcm,
+                           fo_pcm_format fmt, size_t frames, void *dst_pcm)
+{
+    uint32_t sc = e->stream_channels;
+    uint32_t wc = e->work_channels;
+    size_t i;
+    if (sc == wc) {
+        size_t es = (fmt == FO_PCM_FLOAT) ? sizeof(float) : sizeof(int16_t);
+        memcpy(dst_pcm, src_pcm, frames * wc * es);
+        return;
+    }
+    if (fmt == FO_PCM_FLOAT) {
+        const float *s = (const float *)src_pcm;
+        float *d = (float *)dst_pcm;
+        for (i = 0; i < frames; ++i) {
+            if (sc == 1 && wc == 2) { d[2 * i] = s[i]; d[2 * i + 1] = s[i]; }
+            else /* sc==2, wc==1 */ d[i] = s[2 * i]; /* перший канал */
+        }
+    } else {
+        const int16_t *s = (const int16_t *)src_pcm;
+        int16_t *d = (int16_t *)dst_pcm;
+        for (i = 0; i < frames; ++i) {
+            if (sc == 1 && wc == 2) { d[2 * i] = s[i]; d[2 * i + 1] = s[i]; }
+            else d[i] = s[2 * i];
+        }
+    }
+}
+
 static int64_t decode_and_enqueue(fo_engine *e, const uint8_t *pkt, size_t len)
 {
     if (!e->decoder_ready) return FO_NOT_OPEN;
@@ -206,11 +287,11 @@ static int64_t decode_and_enqueue(fo_engine *e, const uint8_t *pkt, size_t len)
         if (vol != 32768) {
             float g = (float)vol / 32768.0f;
             if (dec_fmt == FO_PCM_FLOAT) {
-                size_t total = (size_t)n * e->decoder.channels;
+                size_t total = (size_t)n * e->stream_channels;
                 size_t i;
                 for (i = 0; i < total; ++i) e->tmp_f32[i] *= g;
             } else {
-                size_t total = (size_t)n * e->decoder.channels;
+                size_t total = (size_t)n * e->stream_channels;
                 size_t i;
                 for (i = 0; i < total; ++i) {
                     int v = (int)e->tmp_s16[i] * vol / 32768;
@@ -224,22 +305,24 @@ static int64_t decode_and_enqueue(fo_engine *e, const uint8_t *pkt, size_t len)
 
     int64_t produced = 0;
     if (e->cfg.target_sample_rate != 48000) {
-        produced = fo_resampler_process(&e->resampler, dec_out, (size_t)n, dec_fmt,
-                                        e->resample_out, e->resample_out_cap_frames,
+        fo_engine_upmix_block(e, dec_out, dec_fmt, (size_t)n, e->ring_work);
+        produced = fo_resampler_process(&e->resampler, e->ring_work, (size_t)n,
+                                        dec_fmt /* resampler прийме float і s16 через конверсію */,
+                                        e->ring_work_resample_buf,
+                                        e->ring_work_resample_cap_frames,
                                         e->cfg.format);
     } else {
-        /* паспортне копіювання формату декодера -> кільце:
-           dec_fmt вже збігається з cfg.format за вибором вище */
+        /* паспорт: upmix у тимчасовий робочий буфер, потім у кільце */
+        fo_engine_upmix_block(e, dec_out, dec_fmt, (size_t)n, e->ring_work);
         produced = n;
-        uint64_t w = fo_ring_write(&e->ring, dec_out, (uint64_t)n);
+        uint64_t w = fo_ring_write(&e->ring, e->ring_work, (uint64_t)n);
         if ((uint64_t)n > w) FO_ATOMIC_FETCH_ADD_U64(&e->st_samples_dropped, n - (int64_t)w);
         FO_ATOMIC_FETCH_ADD_U64(&e->total_decoded_frames, (uint64_t)n);
-        FO_ATOMIC_FETCH_ADD_U64(&e->st_frames_out, 0); /* frames_out рахує supply */
         return (int64_t)w > 0 ? FO_OK : FO_OVERFLOW;
     }
     if (produced < 0) return (int64_t)produced;
 
-    uint64_t w = fo_ring_write(&e->ring, e->resample_out, (uint64_t)produced);
+    uint64_t w = fo_ring_write(&e->ring, e->ring_work_resample_buf, (uint64_t)produced);
     if ((uint64_t)produced > w)
         FO_ATOMIC_FETCH_ADD_U64(&e->st_samples_dropped, produced - (int64_t)w);
     FO_ATOMIC_FETCH_ADD_U64(&e->total_decoded_frames, (uint64_t)produced);
@@ -304,15 +387,19 @@ int64_t fo_engine_supply(void *user, void *dst, size_t frames, fo_pcm_format fmt
     if (!e || !dst) return FO_INVALID_ARG;
     (void)fmt; /* dst у форматі кільця (cfg.format) — пристрій просить налаштоване */
 
-    /* Якщо фоновий потік не ввімкнено — підтягуємо пакети ліниво тут. */
+    /* Якщо фоновий потік не ввімкнено — підтягуємо пакети ліниво тут.
+       М'ютекс на час pull потрібен, щоб seek (який теж під м'ютексом)
+       не міняв demux/ring під час декодування. */
     if ((e->cfg.flags & FO_FLAG_DECODE_THREAD) == 0 && !FO_ATOMIC_LOAD_INT(&e->eof) && e->opened) {
         int guard = 0;
+        fo_mutex_lock(&e->mutex);
         while (fo_ring_available_write(&e->ring) > 0 && guard++ < 64) {
             int64_t r = fo_engine_pull_one_packet(e);
             if (r == 0) break;                 /* EOF */
             if (r == FO_BAD_PACKET) continue;  /* битий пакет — наступний */
             if (r < 0) break;
         }
+        fo_mutex_unlock(&e->mutex);
     }
 
     uint64_t got = fo_ring_read(&e->ring, dst, frames);

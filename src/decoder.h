@@ -17,14 +17,17 @@ typedef struct fo_decoder {
     OpusDecoder *dec;
     uint32_t     channels;     /* 1 або 2 */
     int          fec_enabled;  /* чи просити FEC при втраті */
-    /* переиспользуемый буфер декодера (max 120 мс при 48 кГц) */
+    fo_allocator alloc;        /* ефективний алокатор движка */
+    int16_t      gain_q78;     /* чинний gain; OPUS_RESET_STATE його скидає, тому зберігаємо і відновлюємо */
+    /* переиспользuемый буфер декодера (max 120 мс при 48 кГц) */
     float       *pcm_f32;      /* 5760 * 2 */
     size_t       pcm_f32_cap;
     int16_t     *pcm_s16;
     size_t       pcm_s16_cap;
 } fo_decoder;
 
-fo_status fo_decoder_init(fo_decoder *d, uint32_t channels);
+fo_status fo_decoder_init(fo_decoder *d, uint32_t channels,
+                          const fo_allocator *alloc);
 void      fo_decoder_deinit(fo_decoder *d);
 
 /* Встановити gain у dB (Q7.8 int16 або float dB через обгортку). */

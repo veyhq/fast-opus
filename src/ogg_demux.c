@@ -77,6 +77,20 @@ static int io_seek(fo_bytes_io *io, int64_t pos) {
     return 1;
 }
 
+/* Зрощення скретч-буфера тіла сторінки ЧЕРЕЗ алокатор io (ніколи realloc:
+   кастомний алокатор може не підтримувати його семантику, а вміст буфера
+   все одно перезаписується читанням сторінки — копія не потрібна). */
+static int io_ensure_buf(fo_bytes_io *io, size_t need) {
+    uint8_t *nb;
+    if (io->buf_cap >= need) return 1;
+    nb = a_alloc(&io->alloc, need);
+    if (!nb) return 0;
+    a_free(&io->alloc, io->buf);
+    io->buf = nb;
+    io->buf_cap = need;
+    return 1;
+}
+
 static int find_capture(fo_bytes_io *io) {
     /* KMP-автомат для сигнатури "OggS": читаємо по байту до повного збігу.
        Позиція io після повернення 1 — одразу ПІСЛЯ сигнатури (4 байти);
@@ -99,13 +113,40 @@ static int find_capture(fo_bytes_io *io) {
 }
 
 /* -------------------------------------------------------------- demux */
-void fo_demux_init(fo_ogg_demux *d) {
+static void demux_setup(fo_ogg_demux *d, const fo_allocator *alloc, int keep_pkt) {
+    uint8_t *old_pkt = NULL;
+    size_t old_cap = 0;
+    fo_allocator old_alloc;
+    memset(&old_alloc, 0, sizeof(old_alloc));
+    if (keep_pkt && d) {
+        old_pkt = d->pkt;
+        old_cap = d->pkt_cap;
+        old_alloc = d->alloc;
+    }
     memset(d, 0, sizeof(*d));
+    if (alloc) d->alloc = *alloc;
+    else if (keep_pkt) d->alloc = old_alloc;
     d->resync = 1;
+    if (keep_pkt) {
+        d->pkt = old_pkt;
+        d->pkt_cap = old_cap;
+        d->pkt_len = 0;
+    }
 }
 
-void fo_demux_free(fo_ogg_demux *d, const fo_allocator *alloc) {
-    a_free(alloc, d->pkt);
+void fo_demux_init(fo_ogg_demux *d, const fo_allocator *alloc) {
+    if (!d) return;
+    demux_setup(d, alloc, 0);
+}
+
+void fo_demux_reset(fo_ogg_demux *d, const fo_allocator *alloc) {
+    if (!d) return;
+    demux_setup(d, alloc, 1);
+}
+
+void fo_demux_free(fo_ogg_demux *d) {
+    if (!d) return;
+    a_free(&d->alloc, d->pkt);
     d->pkt = NULL;
     d->pkt_len = d->pkt_cap = 0;
 }
@@ -124,16 +165,15 @@ fo_status fo_opus_head_parse(const uint8_t *pkt, size_t len, fo_opus_head_info *
     return FO_OK;
 }
 
-static fo_status pkt_append(fo_ogg_demux *d, const uint8_t *data, size_t len,
-                            const fo_allocator *alloc) {
+static fo_status pkt_append(fo_ogg_demux *d, const uint8_t *data, size_t len) {
     if (d->pkt_len + len > d->pkt_cap) {
         size_t nc = d->pkt_cap ? d->pkt_cap * 2 : 4096;
         while (nc < d->pkt_len + len) nc *= 2;
-        uint8_t *np = a_alloc(alloc, nc);
+        uint8_t *np = a_alloc(&d->alloc, nc);
         if (!np) return FO_OOM;
         if (d->pkt) {
             memcpy(np, d->pkt, d->pkt_len);
-            a_free(alloc, d->pkt);
+            a_free(&d->alloc, d->pkt);
         }
         d->pkt = np;
         d->pkt_cap = nc;
@@ -192,12 +232,7 @@ int64_t fo_demux_next_packet(fo_ogg_demux *d, fo_bytes_io *io,
         for (i = 0; i < nseg; ++i) body_len += segtab[i];
 
         /* тимчасовий буфер тіла сторінки (перевикористовується) */
-        if (body_len > io->buf_cap) {
-            uint8_t *nb = (uint8_t *)realloc(io->buf, body_len);
-            if (!nb) return FO_OOM;
-            io->buf = nb;
-            io->buf_cap = body_len;
-        }
+        if (!io_ensure_buf(io, body_len)) return FO_OOM;
         if (body_len > 0 && !io_read(io, io->buf, body_len)) return 0;
 
         /* CRC-перевірка по всій сторінці (поле CRC вважається нульовим) */
@@ -234,7 +269,7 @@ int64_t fo_demux_next_packet(fo_ogg_demux *d, fo_bytes_io *io,
             uint8_t slen = segtab[i];
             if (slen < 255) {
                 /* кінець пакета на цьому сегменті */
-                fo_status st = pkt_append(d, body + off, slen, NULL);
+                fo_status st = pkt_append(d, body + off, slen);
                 if (st != FO_OK) return st;
                 off += slen;
                 if (d->pkt_len == 0) continue; /* порожній пакет пропускаємо */
@@ -247,7 +282,7 @@ int64_t fo_demux_next_packet(fo_ogg_demux *d, fo_bytes_io *io,
                 d->pkt_len = 0;
                 return plen;
             } else {
-                fo_status st = pkt_append(d, body + off, 255, NULL);
+                fo_status st = pkt_append(d, body + off, 255);
                 if (st != FO_OK) return st;
                 off += 255;
             }
@@ -294,12 +329,7 @@ double fo_demux_scan_duration(fo_bytes_io *io,
         size_t body_len = 0;
         int i;
         for (i = 0; i < nseg; ++i) body_len += segtab[i];
-        if (body_len > io->buf_cap) {
-            uint8_t *nb = (uint8_t *)realloc(io->buf, body_len);
-            if (!nb) break;
-            io->buf = nb;
-            io->buf_cap = body_len;
-        }
+        if (!io_ensure_buf(io, body_len)) break;
         if (body_len > 0 && !io_read(io, io->buf, body_len)) break;
 
         uint32_t crc_stored = rd32le(hdr + 22);
