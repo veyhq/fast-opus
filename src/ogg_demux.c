@@ -261,6 +261,19 @@ double fo_demux_scan_duration(fo_bytes_io *io,
 {
     if (!io) return -1.0;
     int64_t saved_pos = (int64_t)io->pos;
+    /* Сканування ВСЕГДА стартує з початку джерела: поточна позиція io
+       після попереднього відтворення/EOF може бути в кінці, і тоді скан
+       не знаходить жодної сторінки. Для no-seek callback-джерел скан
+       недоступний — одразу -1 без руху позиції. */
+    int seekable = !io->use_src || (io->src.seek != NULL);
+    if (!seekable) {
+        if (out_bytepos) *out_bytepos = -1;
+        return -1.0;
+    }
+    if (!io_seek(io, 0)) {
+        if (out_bytepos) *out_bytepos = -1;
+        return -1.0;
+    }
     int64_t target_granule = (seek_seconds > 0)
                                  ? (int64_t)(seek_seconds * 48000.0)
                                  : -1;
@@ -300,7 +313,9 @@ double fo_demux_scan_duration(fo_bytes_io *io,
 
         int64_t granule = (int64_t)rd64le(hdr + 6);
         if (granule >= 0) last_granule = granule;
-        if (target_granule >= 0 && found_pos < 0 && granule >= target_granule)
+        /* target_granule == -1 (seek на 0 / duration-скан): перша валідна
+           сторінка одразу задовольняє granule >= -1 — позиція початку. */
+        if (found_pos < 0 && granule >= target_granule)
             found_pos = page_start;
     }
 

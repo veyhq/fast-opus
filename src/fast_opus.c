@@ -254,7 +254,22 @@ fo_status fo_seek_seconds(void *engine_handle, double seconds) {
     if (e->decoder_ready) fo_decoder_reset(&e->decoder);
     if (e->resampler_ready) fo_resampler_reset(&e->resampler);
     fo_ring_clear(&e->ring);
-    fo_demux_init(&e->demux);
+    /* ЗБЕРІГАЄМО OpusHead: fo_demux_init скидає have_head, і pull-логіка
+       без нього відкидає кожен аудіопакет («декодер не готовий») до EOF.
+       Декодер уже існує і скинутий reset'ом — head йому не потрібен,
+       але демексер мусить знати, що потік уже ідентифіковано. */
+    {
+        int saved_have_head = e->demux.have_head;
+        fo_opus_head_info saved_head = e->demux.head;
+        uint8_t *saved_pkt = e->demux.pkt;
+        size_t saved_cap = e->demux.pkt_cap;
+        fo_demux_init(&e->demux);
+        e->demux.have_head = saved_have_head;
+        e->demux.head = saved_head;
+        e->demux.pkt = saved_pkt;
+        e->demux.pkt_cap = saved_cap;
+        e->demux.pkt_len = 0;
+    }
 
     if (e->io.use_src) {
         e->io.src.seek(e->io.src.user, bytepos, 0);

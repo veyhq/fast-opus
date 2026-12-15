@@ -264,12 +264,15 @@ int64_t fo_engine_pull_one_packet(fo_engine *e) {
             e->demux.head = head;
             e->demux.have_head = 1;
             if (ensure_decoder_and_resampler(e, &head) != FO_OK) return FO_OOM;
-            /* OpusTags та наступні службовий пакети просто пропустятся далі */
+            return 1; /* службовий пакет */
         }
-        /* перший пакет завжди OpusHead; якщо ні — пропускаємо як службовий */
-        return 1;
+        /* Не OpusHead: до створення декодера пакет декодувати нічим —
+           пропускаємо (початок потоку або seek до першого pull). Якщо
+           декодер уже готовий (seek зберігає head) — падаємо нижче. */
+        if (!e->decoder_ready) return 1;
     }
-    if (plen >= 8 && memcmp(pkt, "OpusTags", 8) == 0) return 1;
+    if (plen >= 8 && (memcmp(pkt, "OpusTags", 8) == 0 ||
+                      memcmp(pkt, "OpusHead", 8) == 0)) return 1;
 
     return decode_and_enqueue(e, pkt, (size_t)plen);
 }
